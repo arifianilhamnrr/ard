@@ -1,0 +1,117 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <clipPath id="squircleClip">
+      <rect x="44" y="44" width="936" height="936" rx="216"/>
+    </clipPath>
+
+    <linearGradient id="bgGrad" x1="120" y1="80" x2="904" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B2352"/>
+      <stop offset="52%" stop-color="#133D85"/>
+      <stop offset="100%" stop-color="#0B274F"/>
+    </linearGradient>
+
+    <radialGradient id="haloTopRight" cx="760" cy="240" r="460" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#62B2FF" stop-opacity="0.76"/>
+      <stop offset="55%" stop-color="#296AD4" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#10316B" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="haloBotLeft" cx="240" cy="810" r="440" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#45E2DB" stop-opacity="0.72"/>
+      <stop offset="55%" stop-color="#1A9AA6" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#0B274F" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="backGlassFill" x1="166" y1="236" x2="694" y2="590" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E2F4FF" stop-opacity="0.34"/>
+      <stop offset="48%" stop-color="#6CAEF5" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#183F7A" stop-opacity="0.26"/>
+    </linearGradient>
+
+    <linearGradient id="backGlassRim" x1="166" y1="236" x2="694" y2="590" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.90"/>
+      <stop offset="35%" stop-color="#9CD0FF" stop-opacity="0.22"/>
+      <stop offset="72%" stop-color="#6EB6F5" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#C8EEFF" stop-opacity="0.74"/>
+    </linearGradient>
+
+    <linearGradient id="frontGlassFill" x1="474" y1="296" x2="862" y2="800" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.48"/>
+      <stop offset="38%" stop-color="#99D6FF" stop-opacity="0.24"/>
+      <stop offset="76%" stop-color="#3DBFD1" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#C6F7FF" stop-opacity="0.38"/>
+    </linearGradient>
+
+    <linearGradient id="frontGlassRim" x1="474" y1="296" x2="862" y2="800" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.98"/>
+      <stop offset="28%" stop-color="#B8E4FF" stop-opacity="0.30"/>
+      <stop offset="68%" stop-color="#6CD8E6" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#E6FFFF" stop-opacity="0.94"/>
+    </linearGradient>
+
+    <linearGradient id="prismRim" x1="478" y1="796" x2="858" y2="300" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#64F2E8" stop-opacity="0.58"/>
+      <stop offset="50%" stop-color="#78B8FF" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#C4E0FF" stop-opacity="0.48"/>
+    </linearGradient>
+
+    <linearGradient id="topSheen" x1="668" y1="306" x2="668" y2="510" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.36"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="linkGrad" x1="560" y1="450" x2="770" y2="640" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="55%" stop-color="#BDF8FF"/>
+      <stop offset="100%" stop-color="#56EAE2"/>
+    </linearGradient>
+
+    <linearGradient id="outerRim" x1="120" y1="60" x2="904" y2="964" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E6F4FF" stop-opacity="0.60"/>
+      <stop offset="40%" stop-color="#6EA8EB" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#7BEAE8" stop-opacity="0.50"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Clipped App Icon Interior (zero bleed outside squircle!) -->
+  <g clip-path="url(#squircleClip)">
+    <rect x="44" y="44" width="936" height="936" fill="url(#bgGrad)"/>
+    <rect x="44" y="44" width="936" height="936" fill="url(#haloTopRight)"/>
+    <rect x="44" y="44" width="936" height="936" fill="url(#haloBotLeft)"/>
+
+    <!-- Crisp Glacial Orbital Arcs clipped cleanly inside the squircle -->
+    <circle cx="755" cy="255" r="295" fill="none" stroke="#B6DEFF" stroke-opacity="0.22" stroke-width="5"/>
+    <circle cx="255" cy="795" r="275" fill="none" stroke="#8CF5F2" stroke-opacity="0.22" stroke-width="5"/>
+  </g>
+
+  <!-- Outer subtle glass rim -->
+  <rect x="48" y="48" width="928" height="928" rx="212" fill="none" stroke="url(#outerRim)" stroke-width="6"/>
+
+  <!-- Back Plane: Landscape Host / Virtual Display -->
+  <rect x="166" y="236" width="528" height="352" rx="64" fill="#06142C" fill-opacity="0.34" transform="translate(0 18)"/>
+  <rect x="166" y="236" width="528" height="352" rx="64" fill="url(#backGlassFill)"/>
+  <rect x="166" y="236" width="528" height="352" rx="64" fill="none" stroke="url(#backGlassRim)" stroke-width="9"/>
+
+  <!-- Minimal Host Window Dots + Stand -->
+  <circle cx="232" cy="296" r="13" fill="#FFFFFF" fill-opacity="0.72"/>
+  <circle cx="276" cy="296" r="13" fill="#9BD4FF" fill-opacity="0.48"/>
+  <circle cx="320" cy="296" r="13" fill="#70E8E4" fill-opacity="0.48"/>
+  <rect x="336" y="618" width="188" height="18" rx="9" fill="#A6D8FF" fill-opacity="0.46"/>
+
+  <!-- Front Plane: Portrait / Auto-Rotate Tablet Liquid Glass Lens -->
+  <rect x="478" y="298" width="380" height="496" rx="74" fill="#041024" fill-opacity="0.36" transform="translate(0 22)"/>
+  <rect x="478" y="298" width="380" height="496" rx="74" fill="url(#frontGlassFill)"/>
+  <rect x="488" y="308" width="360" height="200" rx="64" fill="url(#topSheen)"/>
+  <rect x="484" y="304" width="368" height="484" rx="68" fill="none" stroke="url(#prismRim)" stroke-width="5"/>
+  <rect x="478" y="298" width="380" height="496" rx="74" fill="none" stroke="url(#frontGlassRim)" stroke-width="11"/>
+
+  <!-- Seamless Display Extend & Auto-Rotate Symbol (clean geometric cast/rotate arcs + core) -->
+  <path d="M590 520 A82 82 0 0 1 738 492" fill="none" stroke="url(#linkGrad)" stroke-width="26" stroke-linecap="round"/>
+  <path d="M744 452 L746 502 L696 500" fill="none" stroke="url(#linkGrad)" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M746 572 A82 82 0 0 1 598 600" fill="none" stroke="url(#linkGrad)" stroke-width="26" stroke-linecap="round"/>
+  <path d="M592 640 L590 590 L640 592" fill="none" stroke="url(#linkGrad)" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="668" cy="546" r="18" fill="url(#linkGrad)"/>
+
+  <!-- Tablet Home Indicator Capsule -->
+  <rect x="614" y="738" width="108" height="14" rx="7" fill="#FFFFFF" fill-opacity="0.74"/>
+</svg>

@@ -1,0 +1,226 @@
+name: Release ARD (macOS DMG/PKG, Linux, Android APK)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.5.2)"
+        required: false
+        default: "v0.5.2"
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: macOS Universal (DMG + PKG)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="${{ github.event.inputs.tag || 'v0.5.2' }}"
+          fi
+          CLEAN="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "clean=${CLEAN}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchains (arm64 + x86_64 Hackintosh)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Build Universal ard-host binary
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.3"
+        run: |
+          cargo build -p ard-host --release --target aarch64-apple-darwin
+          cargo build -p ard-host --release --target x86_64-apple-darwin
+          mkdir -p out
+          lipo -create \
+            target/aarch64-apple-darwin/release/ard-host \
+            target/x86_64-apple-darwin/release/ard-host \
+            -output out/ard-host
+          chmod +x out/ard-host
+          file out/ard-host
+
+      - name: Download official Google macOS adb for zero-setup USB reverse
+        run: |
+          curl -fsSL "https://dl.google.com/android/repository/platform-tools-latest-darwin.zip" -o platform-tools.zip
+          unzip -q platform-tools.zip platform-tools/adb
+          cp platform-tools/adb out/adb
+          chmod +x out/adb
+          file out/adb
+
+      - name: Package macOS Universal .app, .dmg, and .pkg
+        run: |
+          chmod +x scripts/package-macos.sh
+          ./scripts/package-macos.sh "${{ steps.ver.outputs.tag }}"
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-artifacts
+          path: |
+            out/*.dmg
+            out/*.pkg
+
+  build-linux:
+    name: Linux x86_64 Host
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="${{ github.event.inputs.tag || 'v0.5.2' }}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux VAAPI/Wayland/Opus dev libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libavcodec-dev libavutil-dev libswscale-dev \
+            libva-dev libdrm-dev libgbm-dev libxkbcommon-dev \
+            libpulse-dev libopus-dev libdbus-1-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test & Build ard-host (Linux release)
+        run: |
+          cargo test -p ard-proto
+          cargo build -p ard-host --release
+          mkdir -p out/ard-host-linux
+          cp target/release/ard-host out/ard-host-linux/
+          cp assets/ard-logo.svg out/ard-host-linux/
+          cp README.md out/ard-host-linux/
+          tar -czf "out/ard-host-${{ steps.ver.outputs.tag }}-linux-x86_64.tar.gz" -C out/ard-host-linux .
+          ls -lh out/*.tar.gz
+
+      - name: Upload Linux release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-artifacts
+          path: out/*.tar.gz
+
+  build-android:
+    name: Android Slim APK (arm64-v8a)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="${{ github.event.inputs.tag || 'v0.5.2' }}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK 36 & NDK 28
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+
+      - name: Install Rust aarch64-linux-android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Build slim Rust JNI library (libard_core.so)
+        run: |
+          TOOLCHAIN="${ANDROID_HOME}/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${TOOLCHAIN}/aarch64-linux-android29-clang"
+          export CC_aarch64_linux_android="${TOOLCHAIN}/aarch64-linux-android29-clang"
+          export AR_aarch64_linux_android="${TOOLCHAIN}/llvm-ar"
+          cargo build -p ard-android-core --target aarch64-linux-android --release
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          cp target/aarch64-linux-android/release/libard_core.so android/app/src/main/jniLibs/arm64-v8a/
+
+      - name: Setup Gradle 9.5.0
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.5.0"
+
+      - name: Build R8-minified Release APK
+        run: |
+          cd android
+          gradle --no-daemon assembleRelease
+          mkdir -p ../out
+          cp app/build/outputs/apk/release/app-release.apk "../out/ard-client-${{ steps.ver.outputs.tag }}.apk"
+          ls -lh ../out/*.apk
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-artifacts
+          path: out/*.apk
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-macos, build-linux, build-android]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Resolve tag
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="${{ github.event.inputs.tag || 'v0.5.2' }}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: ARD ${{ steps.ver.outputs.tag }}
+          generate_release_notes: true
+          body: |
+            ## ARD — Android Remote Display (${{ steps.ver.outputs.tag }})
+
+            ### Downloads
+            - **macOS (Apple Silicon & Intel Hackintosh Universal):**
+              - `ARD-Host-${{ steps.ver.outputs.tag }}-macos-universal.dmg` (drag `ARD Host.app` to Applications)
+              - `ARD-Host-${{ steps.ver.outputs.tag }}-macos-universal.pkg` (native installer + `/usr/local/bin/ard-host` CLI)
+              - Includes **built-in Virtual Display (`CGVirtualDisplay`)** (no BetterDisplay needed) and **bundled `adb`** for automatic USB `adb reverse`!
+            - **Linux (x86_64 Hyprland / Wayland VAAPI):**
+              - `ard-host-${{ steps.ver.outputs.tag }}-linux-x86_64.tar.gz`
+            - **Android Tablet (`arm64-v8a`, ~2.7 MB slim release APK):**
+              - `ard-client-${{ steps.ver.outputs.tag }}.apk` (AGSL Liquid Glass 2.0 UI, live host temperature HUD, HEVC + HW H.264, Opus Surround Audio)
+          files: release-files/*

@@ -92,37 +92,97 @@ fn hostname_string() -> String {
     "ard-host".into()
 }
 
+fn resolve_adb_binary() -> std::path::PathBuf {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            // Bundled inside macOS ARD Host.app/Contents/MacOS/adb or sibling binary
+            candidates.push(dir.join("adb"));
+            // Bundled inside macOS ARD Host.app/Contents/Resources/adb
+            candidates.push(dir.join("../Resources/adb"));
+            candidates.push(dir.join("../Resources/platform-tools/adb"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let h = std::path::PathBuf::from(home);
+        candidates.push(h.join("Library/Android/sdk/platform-tools/adb"));
+        candidates.push(h.join("Android/Sdk/platform-tools/adb"));
+        candidates.push(h.join(".local/bin/adb"));
+    }
+    candidates.push(std::path::PathBuf::from("/opt/homebrew/bin/adb"));
+    candidates.push(std::path::PathBuf::from("/usr/local/bin/adb"));
+    candidates.push(std::path::PathBuf::from("/usr/bin/adb"));
+
+    for p in candidates {
+        if p.is_file() {
+            return p;
+        }
+    }
+    std::path::PathBuf::from("adb")
+}
+
 fn spawn_adb_watcher(port: u16) {
     thread::Builder::new()
         .name("ard-adb".into())
         .spawn(move || {
-            let mut last_attached = false;
+            let adb = resolve_adb_binary();
+            info!("ADB auto-reverse watcher using: {}", adb.display());
+            // Warm up adb server once so USB devices attach immediately
+            let _ = Command::new(&adb)
+                .arg("start-server")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+
+            let mut active_serials: Vec<String> = Vec::new();
             let spec = format!("tcp:{port}");
             loop {
-                let state = Command::new("adb").arg("get-state").output();
-                let attached = matches!(state, Ok(o) if o.status.success());
-                if attached {
-                    let list = Command::new("adb").args(["reverse", "--list"]).output();
+                let mut online: Vec<String> = Vec::new();
+                if let Ok(out) = Command::new(&adb).arg("devices").output() {
+                    if out.status.success() {
+                        let txt = String::from_utf8_lossy(&out.stdout);
+                        for line in txt.lines().skip(1) {
+                            let mut parts = line.split_whitespace();
+                            if let (Some(serial), Some("device")) = (parts.next(), parts.next()) {
+                                online.push(serial.to_string());
+                            }
+                        }
+                    }
+                }
+
+                for serial in &online {
+                    let list = Command::new(&adb)
+                        .args(["-s", serial, "reverse", "--list"])
+                        .output();
                     let already = match list {
                         Ok(o) => String::from_utf8_lossy(&o.stdout).contains(&spec),
                         Err(_) => false,
                     };
                     if !already {
-                        match Command::new("adb").args(["reverse", &spec, &spec]).output() {
+                        match Command::new(&adb)
+                            .args(["-s", serial, "reverse", &spec, &spec])
+                            .output()
+                        {
                             Ok(o) if o.status.success() => {
-                                info!("ADB reverse active: {spec} -> {spec}");
+                                info!("ADB reverse active ({serial}): {spec} -> {spec}");
                             }
                             Ok(o) => {
-                                debug!("adb reverse failed: {}", String::from_utf8_lossy(&o.stderr));
+                                debug!(
+                                    "adb reverse ({serial}) failed: {}",
+                                    String::from_utf8_lossy(&o.stderr)
+                                );
                             }
                             Err(_) => {}
                         }
                     }
-                    last_attached = true;
-                } else if last_attached {
-                    info!("ADB device detached");
-                    last_attached = false;
                 }
+
+                for old in &active_serials {
+                    if !online.contains(old) {
+                        info!("ADB device detached ({old})");
+                    }
+                }
+                active_serials = online;
                 thread::sleep(Duration::from_secs(2));
             }
         })

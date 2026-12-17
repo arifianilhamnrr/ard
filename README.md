@@ -1,4 +1,10 @@
+<p align="center">
+  <img src="assets/ard-logo.png" width="128" height="128" alt="ARD Logo" />
+</p>
+
 # ARD — Android Remote Display (Rust)
+
+> Editable vector logo source: [`assets/ard-logo.figcraft`](assets/ard-logo.figcraft) (designed in FigCraft) · Prebuilt **macOS Universal `.dmg` / `.pkg`** (with bundled `adb` + built-in Virtual Display), **Linux host**, and **~2.7 MB Android `.apk`** are built automatically via GitHub Actions on every `v*` tag release.
 
 Low-latency remote display stack written in Rust for using an Android tablet as a primary or secondary monitor over **USB (`adb reverse`)** or **local Wi-Fi**, with:
 

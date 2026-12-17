@@ -42,7 +42,7 @@ import kotlinx.coroutines.launch
 import kotlin.concurrent.thread
 import kotlin.math.roundToInt
 
-private const val APP_VERSION_LABEL = "v0.5.1"
+private const val APP_VERSION_LABEL = "v0.5.2"
 
 class MainActivity : ComponentActivity() {
     private var discoveryHelper: LanDiscoveryHelper? = null
