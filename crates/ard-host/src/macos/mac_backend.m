@@ -182,7 +182,9 @@ uint32_t ard_mac_ensure_virtual_display(int req_w, int req_h, int req_fps, float
                 g_vdisp_last_scale = req_scale;
                 /* Give WindowServer a moment to publish the new virtual display mode to ScreenCaptureKit */
                 usleep(newly_created ? 220000 : 120000);
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
                 ard_mac_configure_display(g_virtual_display_id, req_w, req_h, req_fps);
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
             }
         }
 
@@ -639,17 +641,30 @@ static int g_right_down = 0;
 static CGEventFlags g_mod_flags = 0;
 
 void ard_mac_pointer_abs(uint32_t display_id, float x_norm, float y_norm) {
-    CGRect bounds = CGDisplayBounds(display_id);
+    uint32_t target = (g_virtual_display_id != 0) ? g_virtual_display_id : display_id;
+    CGRect bounds = CGDisplayBounds(target);
+    double bw = bounds.size.width;
+    double bh = bounds.size.height;
+    /* Use tracked virtual display dimensions so live rotation never lags behind stale CoreGraphics bounds cache */
+    if (g_virtual_display_id != 0 && target == g_virtual_display_id && g_vdisp_last_w > 0 && g_vdisp_last_h > 0) {
+        bw = (double)g_vdisp_last_w;
+        bh = (double)g_vdisp_last_h;
+    }
     if (x_norm < 0.0f) x_norm = 0.0f;
     if (x_norm > 1.0f) x_norm = 1.0f;
     if (y_norm < 0.0f) y_norm = 0.0f;
     if (y_norm > 1.0f) y_norm = 1.0f;
 
-    CGPoint pt = CGPointMake(
-        bounds.origin.x + (double)x_norm * bounds.size.width,
-        bounds.origin.y + (double)y_norm * bounds.size.height
-    );
+    double px = bounds.origin.x + (double)x_norm * bw;
+    double py = bounds.origin.y + (double)y_norm * bh;
+    if (px > bounds.origin.x + bw - 1.0) px = bounds.origin.x + bw - 1.0;
+    if (py > bounds.origin.y + bh - 1.0) py = bounds.origin.y + bh - 1.0;
+    CGPoint pt = CGPointMake(px, py);
     g_last_pos = pt;
+
+    /* Warp cursor synchronously so immediate click events land on the exact tapped point */
+    CGWarpMouseCursorPosition(pt);
+    CGAssociateMouseAndMouseCursorPosition(true);
 
     CGEventType ev_type = g_left_down ? kCGEventLeftMouseDragged
                         : (g_right_down ? kCGEventRightMouseDragged : kCGEventMouseMoved);
