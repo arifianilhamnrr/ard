@@ -62,6 +62,12 @@ type FrameCallbackFn = extern "C" fn(
 );
 
 extern "C" {
+    fn ard_mac_ensure_virtual_display(
+        req_w: c_int,
+        req_h: c_int,
+        req_fps: c_int,
+        req_scale: f32,
+    ) -> c_uint;
     fn ard_mac_resolve_display_id(output_selector: *const std::os::raw::c_char) -> c_uint;
     fn ard_mac_configure_display(display_id: c_uint, width: c_int, height: c_int, fps: c_int);
     fn ard_mac_stream_create(
@@ -112,8 +118,16 @@ impl PlatformInputHandle {
     }
 }
 
+fn is_virtual_output_selector(selector: &str) -> bool {
+    let s = selector.trim();
+    s.is_empty()
+        || s.eq_ignore_ascii_case("virtual")
+        || s.eq_ignore_ascii_case("auto")
+        || s.eq_ignore_ascii_case("HEADLESS-TAB")
+}
+
 fn resolve_display_id(output_name: &str) -> u32 {
-    let c_sel = std::ffi::CString::new(output_name).unwrap_or_else(|_| std::ffi::CString::new("0").unwrap());
+    let c_sel = std::ffi::CString::new(output_name).unwrap_or_else(|_| std::ffi::CString::new("virtual").unwrap());
     unsafe { ard_mac_resolve_display_id(c_sel.as_ptr()) }
 }
 
@@ -123,10 +137,17 @@ pub fn read_host_telemetry() -> ard_proto::HostStatsMsg {
 
 pub fn init_environment(cfg: &BackendConfig) {
     let disp = resolve_display_id(&cfg.output_name);
-    info!(
-        "macOS backend initialized (selector='{}' -> CGDirectDisplayID={})",
-        cfg.output_name, disp
-    );
+    if is_virtual_output_selector(&cfg.output_name) {
+        info!(
+            "macOS built-in Virtual Display active ('ARD Virtual Display', CGDirectDisplayID={}) — no BetterDisplay needed!",
+            disp
+        );
+    } else {
+        info!(
+            "macOS backend initialized (selector='{}' -> CGDirectDisplayID={})",
+            cfg.output_name, disp
+        );
+    }
     info!("Make sure Screen Recording & Accessibility permissions are granted in System Settings.");
 }
 
@@ -216,14 +237,25 @@ impl MacStreamSession {
         }
         self.queue.frames.lock().unwrap().clear();
 
-        self.display_id = resolve_display_id(&self.cfg.output_name);
-        unsafe {
-            ard_mac_configure_display(
-                self.display_id,
-                params.width as c_int,
-                params.height as c_int,
-                params.fps as c_int,
-            );
+        if is_virtual_output_selector(&self.cfg.output_name) {
+            self.display_id = unsafe {
+                ard_mac_ensure_virtual_display(
+                    params.width as c_int,
+                    params.height as c_int,
+                    params.fps as c_int,
+                    params.scale,
+                )
+            };
+        } else {
+            self.display_id = resolve_display_id(&self.cfg.output_name);
+            unsafe {
+                ard_mac_configure_display(
+                    self.display_id,
+                    params.width as c_int,
+                    params.height as c_int,
+                    params.fps as c_int,
+                );
+            }
         }
         self.input.send(InputCommand::RebindOutput);
 

@@ -10,6 +10,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
+#include <unistd.h>
+#include <math.h>
 
 typedef void (*ArdMacFrameCallback)(
     void *user_data,
@@ -19,9 +21,203 @@ typedef void (*ArdMacFrameCallback)(
     int is_keyframe
 );
 
+/* ===================== BUILT-IN NATIVE VIRTUAL DISPLAY (CGVirtualDisplay) =====================
+ * Uses Apple's built-in CoreGraphics CGVirtualDisplay Objective-C runtime API (macOS 11+,
+ * both Intel Hackintosh & Apple Silicon) so ARD creates & live-resizes its own virtual monitor
+ * (Landscape <-> Portrait, HiDPI scaling, 60/90Hz) WITHOUT needing BetterDisplay!
+ */
+
+@interface CGVirtualDisplayMode : NSObject
+@property (readonly, nonatomic) unsigned int width;
+@property (readonly, nonatomic) unsigned int height;
+@property (readonly, nonatomic) double refreshRate;
+- (instancetype)initWithWidth:(unsigned int)width height:(unsigned int)height refreshRate:(double)refreshRate;
+@end
+
+@interface CGVirtualDisplaySettings : NSObject
+@property (nonatomic) unsigned int hiDPI;
+@property (retain, nonatomic) NSArray<CGVirtualDisplayMode *> *modes;
+@end
+
+@interface CGVirtualDisplayDescriptor : NSObject
+@property (retain, nonatomic) dispatch_queue_t queue;
+@property (retain, nonatomic) NSString *name;
+@property (nonatomic) unsigned int maxPixelsWide;
+@property (nonatomic) unsigned int maxPixelsHigh;
+@property (nonatomic) CGSize sizeInMillimeters;
+@property (nonatomic) unsigned int productID;
+@property (nonatomic) unsigned int vendorID;
+@property (nonatomic) unsigned int serialNum;
+@property (nonatomic) CGPoint redPrimary;
+@property (nonatomic) CGPoint greenPrimary;
+@property (nonatomic) CGPoint bluePrimary;
+@property (nonatomic) CGPoint whitePoint;
+@property (copy, nonatomic) void (^terminationHandler)(id display, id error);
+@end
+
+@interface CGVirtualDisplay : NSObject
+@property (readonly, nonatomic) CGDirectDisplayID displayID;
+- (instancetype)initWithDescriptor:(CGVirtualDisplayDescriptor *)descriptor;
+- (BOOL)applySettings:(CGVirtualDisplaySettings *)settings;
+@end
+
+static id g_virtual_display = nil;
+static dispatch_queue_t g_vdisp_queue = nil;
+static CGDirectDisplayID g_virtual_display_id = 0;
+static int g_vdisp_last_w = 0;
+static int g_vdisp_last_h = 0;
+static int g_vdisp_last_fps = 0;
+static float g_vdisp_last_scale = 0.0f;
+
+static int is_virtual_selector(const char *selector) {
+    if (!selector || selector[0] == '\0') return 1;
+    if (strcasecmp(selector, "virtual") == 0) return 1;
+    if (strcasecmp(selector, "auto") == 0) return 1;
+    if (strcasecmp(selector, "HEADLESS-TAB") == 0) return 1;
+    return 0;
+}
+
+static int g_vdisp_atexit_registered = 0;
+
+void ard_mac_destroy_virtual_display(void);
+void ard_mac_configure_display(uint32_t display_id, int req_w, int req_h, int req_fps);
+
+uint32_t ard_mac_ensure_virtual_display(int req_w, int req_h, int req_fps, float req_scale) {
+    @autoreleasepool {
+        Class descCls = NSClassFromString(@"CGVirtualDisplayDescriptor");
+        Class modeCls = NSClassFromString(@"CGVirtualDisplayMode");
+        Class settingsCls = NSClassFromString(@"CGVirtualDisplaySettings");
+        Class displayCls = NSClassFromString(@"CGVirtualDisplay");
+        if (!descCls || !modeCls || !settingsCls || !displayCls) {
+            NSLog(@"[ard-mac] CGVirtualDisplay unavailable on this macOS version; falling back to main display.");
+            return CGMainDisplayID();
+        }
+
+        if (req_w < 320) req_w = 2560;
+        if (req_h < 320) req_h = 1600;
+        if (req_fps < 15) req_fps = 60;
+        if (req_scale < 0.5f) req_scale = 1.0f;
+
+        BOOL newly_created = NO;
+        if (!g_virtual_display) {
+            if (!g_vdisp_queue) {
+                g_vdisp_queue = dispatch_queue_create("com.ard.mac.virtualdisplay", DISPATCH_QUEUE_SERIAL);
+            }
+            CGVirtualDisplayDescriptor *desc = [[descCls alloc] init];
+            desc.queue = g_vdisp_queue;
+            desc.name = @"ARD Virtual Display";
+            desc.maxPixelsWide = 3840;
+            desc.maxPixelsHigh = 3840;
+            /* ~12-inch tablet physical dimensions for natural macOS DPI */
+            desc.sizeInMillimeters = (req_h > req_w) ? CGSizeMake(175.0, 280.0) : CGSizeMake(280.0, 175.0);
+            desc.vendorID = 0x4152;  /* 'AR' */
+            desc.productID = 0x4401; /* 'D\x01' */
+            desc.serialNum = 0x0001;
+            /* Standard sRGB / Rec.709 primaries so ColorSync assigns accurate color */
+            desc.redPrimary = CGPointMake(0.6400, 0.3300);
+            desc.greenPrimary = CGPointMake(0.3000, 0.6000);
+            desc.bluePrimary = CGPointMake(0.1500, 0.0600);
+            desc.whitePoint = CGPointMake(0.3127, 0.3290);
+            desc.terminationHandler = ^(id disp, id err) {
+                NSLog(@"[ard-mac] Virtual display terminated: %@", err);
+                g_virtual_display = nil;
+                g_virtual_display_id = 0;
+            };
+
+            id vdisp = [[displayCls alloc] initWithDescriptor:desc];
+            if (!vdisp) {
+                NSLog(@"[ard-mac] Failed to allocate CGVirtualDisplay; falling back to main display.");
+                return CGMainDisplayID();
+            }
+            g_virtual_display = vdisp;
+            g_virtual_display_id = [(CGVirtualDisplay *)vdisp displayID];
+            if (!g_vdisp_atexit_registered) {
+                atexit(ard_mac_destroy_virtual_display);
+                g_vdisp_atexit_registered = 1;
+            }
+            newly_created = YES;
+            NSLog(@"[ard-mac] Created built-in native 'ARD Virtual Display' (CGDirectDisplayID=%u)", g_virtual_display_id);
+        }
+
+        BOOL changed = newly_created ||
+            g_vdisp_last_w != req_w ||
+            g_vdisp_last_h != req_h ||
+            g_vdisp_last_fps != req_fps ||
+            fabsf(g_vdisp_last_scale - req_scale) > 0.05f;
+
+        if (changed && g_virtual_display) {
+            CGVirtualDisplaySettings *settings = [[settingsCls alloc] init];
+            NSMutableArray *modes = [NSMutableArray array];
+
+            /* For HiDPI scaling (e.g. 1.25x or 2.0x), expose scaled logical mode + native pixel mode.
+             * CGVirtualDisplay with hiDPI=1 automatically renders logical WxH at 2x backing resolution. */
+            if (req_scale > 1.08f) {
+                settings.hiDPI = 1;
+                unsigned int log_w = (unsigned int)(((int)roundf((float)req_w / req_scale)) & ~1);
+                unsigned int log_h = (unsigned int)(((int)roundf((float)req_h / req_scale)) & ~1);
+                if (log_w >= 640 && log_h >= 480) {
+                    [modes addObject:[[modeCls alloc] initWithWidth:log_w height:log_h refreshRate:(double)req_fps]];
+                    if (req_fps != 60) {
+                        [modes addObject:[[modeCls alloc] initWithWidth:log_w height:log_h refreshRate:60.0]];
+                    }
+                }
+            } else {
+                settings.hiDPI = 0;
+            }
+
+            /* Always include exact native pixel mode (and 60Hz fallback) */
+            [modes addObject:[[modeCls alloc] initWithWidth:(unsigned int)req_w height:(unsigned int)req_h refreshRate:(double)req_fps]];
+            if (req_fps != 60) {
+                [modes addObject:[[modeCls alloc] initWithWidth:(unsigned int)req_w height:(unsigned int)req_h refreshRate:60.0]];
+            }
+
+            settings.modes = modes;
+            BOOL ok = [(CGVirtualDisplay *)g_virtual_display applySettings:settings];
+            if (!ok) {
+                NSLog(@"[ard-mac] CGVirtualDisplay applySettings(%dx%d@%d scale=%.2f) returned NO", req_w, req_h, req_fps, req_scale);
+            } else {
+                g_vdisp_last_w = req_w;
+                g_vdisp_last_h = req_h;
+                g_vdisp_last_fps = req_fps;
+                g_vdisp_last_scale = req_scale;
+                /* Give WindowServer a moment to publish the new virtual display mode to ScreenCaptureKit */
+                usleep(newly_created ? 220000 : 120000);
+                ard_mac_configure_display(g_virtual_display_id, req_w, req_h, req_fps);
+            }
+        }
+
+        return g_virtual_display_id ? g_virtual_display_id : CGMainDisplayID();
+    }
+}
+
+void ard_mac_destroy_virtual_display(void) {
+    @autoreleasepool {
+        if (g_virtual_display) {
+            NSLog(@"[ard-mac] Destroying built-in 'ARD Virtual Display' (id=%u)", g_virtual_display_id);
+            g_virtual_display = nil;
+            g_virtual_display_id = 0;
+            g_vdisp_last_w = 0;
+            g_vdisp_last_h = 0;
+            g_vdisp_last_fps = 0;
+            g_vdisp_last_scale = 0.0f;
+        }
+    }
+}
+
 /* ===================== DISPLAY SELECTION & MODE SWITCH ===================== */
 
 uint32_t ard_mac_resolve_display_id(const char *selector) {
+    if (is_virtual_selector(selector)) {
+        if (g_virtual_display_id != 0) {
+            return g_virtual_display_id;
+        }
+        return ard_mac_ensure_virtual_display(2560, 1600, 60, 1.25f);
+    }
+
+    if (selector && strcasecmp(selector, "main") == 0) {
+        return CGMainDisplayID();
+    }
+
     CGDirectDisplayID displays[16];
     uint32_t count = 0;
     if (CGGetOnlineDisplayList(16, displays, &count) != kCGErrorSuccess || count == 0) {
@@ -44,14 +240,6 @@ uint32_t ard_mac_resolve_display_id(const char *selector) {
         }
     }
 
-    /* Default: prefer a secondary/virtual display if available, else main display */
-    if (count > 1) {
-        for (uint32_t i = 0; i < count; i++) {
-            if (displays[i] != CGMainDisplayID()) {
-                return displays[i];
-            }
-        }
-    }
     return CGMainDisplayID();
 }
 
@@ -329,6 +517,9 @@ ArdMacStream *ard_mac_stream_create(
         VTSessionSetProperty(s->vt_session, kVTCompressionPropertyKey_AverageBitRate, (__bridge CFTypeRef)@(bps));
         NSArray *limits = @[ @(bps / 8), @(1.0) ];
         VTSessionSetProperty(s->vt_session, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFTypeRef)limits);
+        VTSessionSetProperty(s->vt_session, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2);
+        VTSessionSetProperty(s->vt_session, kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2);
+        VTSessionSetProperty(s->vt_session, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2);
         VTCompressionSessionPrepareToEncodeFrames(s->vt_session);
 
         /* 2. Acquire SCDisplay via ScreenCaptureKit */

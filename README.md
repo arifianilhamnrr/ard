@@ -3,19 +3,20 @@
 Low-latency remote display stack written in Rust for using an Android tablet as a primary or secondary monitor over **USB (`adb reverse`)** or **local Wi-Fi**, with:
 
 - **Live Auto-Rotate (Portrait ↔ Landscape):** Rotating the tablet dynamically resizes the virtual/host monitor and reconfigures the hardware video pipeline without disconnecting.
-- **Per-Profile Configuration:** Independent profiles for resolution (Match Tablet Native or Custom), refresh rate (30–90Hz), bitrate (2–80 Mbps), codec (HEVC / H.264), orientation mode (Auto / Landscape / Portrait), display scale, and input mode (Direct Touch / Trackpad).
+- **Per-Profile Configuration:** Independent profiles for resolution (Match Tablet Native or Custom), refresh rate (30–90Hz), bitrate (2–80 Mbps), codec (HEVC / H.264), orientation mode (Auto / Landscape / Portrait), display scale, input mode (Direct Touch / Trackpad), and audio mode (Off / Stereo / 5.1 / 7.1).
 - **Cross-Platform Hardware-Accelerated Host (`ard-host`):**
-  - **Linux (Hyprland / Wayland):** `zwlr_screencopy_manager_v1` capture + AMD/Intel **VAAPI** hardware encode (`h264_vaapi` / `hevc_vaapi`) + `hyprctl` live resize + Wayland virtual pointer & keyboard.
-  - **macOS (Hackintosh & Apple Silicon):** Native **ScreenCaptureKit** (zero-copy NV12) + **VideoToolbox** hardware encode (`H.264` / `HEVC`) + CoreGraphics `CGEvent` input — no heavy FFmpeg dependency.
-- **Zero-Setup USB (`adb reverse`) + Wi-Fi Auto-Discovery:** `ard-host` automatically maintains `adb reverse tcp:48100 tcp:48100` whenever the tablet is plugged in and broadcasts a UDP LAN beacon on port `48101`.
+  - **Linux (Hyprland / Wayland):** 2-slot native tiled DMA-BUF `zwlr_screencopy` + single-pass `libva` VPP + AMD/Intel **VAAPI** hardware encode (`h264_vaapi` / `hevc_vaapi`) + adaptive idle FPS (drops to 3 FPS when static, `<0.1ms` HID wakeup) + PipeWire Opus surround audio + System Tray (`StatusNotifierItem`) + live CPU/GPU temperature telemetry.
+  - **macOS (Hackintosh & Apple Silicon):** **Built-in Native Virtual Display (`CGVirtualDisplay`)** — creates & live-resizes its own virtual monitor (Portrait/Landscape + HiDPI) **without needing BetterDisplay** — paired with zero-copy **ScreenCaptureKit** + **VideoToolbox** hardware encode (`H.264` / `HEVC`) + CoreGraphics `CGEvent` input.
+- **Slim Android Client (`~2.6 MB` APK):** Thin Kotlin + Jetpack Compose client with real AGSL iOS 26 **Liquid Glass** lens refraction shaders, hardware `MediaCodec` decoder, Opus audio, live host temperature HUD, and 4-digit PIN pairing with automatic mDNS / UDP IP resolution.
 
 ## Project Layout
 
 - `crates/ard-proto` — Shared binary wire protocol & profile schema.
 - `crates/ard-host` — Cross-platform host daemon (`src/linux/` & `src/macos/`).
-- `crates/ard-android-core` — Android Rust engine compiled to `libard_core.so` (JNI).
-- `android/` — Thin Kotlin + Jetpack Compose Android client (`MediaCodec` HW decoder, live auto-rotate, HUD overlay).
-- `scripts/build-all.sh` — Builds host + Android core + APK, runs `cargo clean`, and optionally installs via ADB.
+- `crates/ard-android-core` — Android Rust engine compiled to `libard_core.so` (JNI, ~798 KB stripped).
+- `android/` — Thin Kotlin + Jetpack Compose Android client (`MediaCodec` HW decoder, Liquid Glass AGSL UI, live auto-rotate, HUD overlay).
+- `scripts/build-all.sh` — Builds Linux host + Android core + slim R8 release APK, runs `cargo clean`, and pushes/installs via ADB.
+- `scripts/install-macos.sh` — One-command macOS builder/installer (with optional `--autostart` LaunchAgent).
 
 ## Quick Start
 
@@ -23,20 +24,32 @@ Low-latency remote display stack written in Rust for using an Android tablet as 
 ```bash
 ./dist/ard-host --output HEADLESS-TAB --port 48100
 ```
-Plug in your tablet via USB (with USB debugging enabled) — `ard-host` automatically sets up `adb reverse tcp:48100 tcp:48100`. Open **ARD Display** on the tablet and tap **Connect** on any USB profile.
+Plug in your tablet via USB (with USB debugging enabled) — `ard-host` automatically maintains `adb reverse tcp:48100 tcp:48100`. For Wi-Fi, tap **Scan Wi-Fi** on the tablet and enter the 4-digit PIN shown in the tray/terminal once.
 
-### 2. Build & Run Host on macOS (Hackintosh / Apple Silicon)
+### 2. Build & Run Host on macOS (Hackintosh / Apple Silicon) — Built-in Virtual Display!
 Requires Xcode Command Line Tools (`xcode-select --install`) and Rust (`rustup`):
 ```bash
-cargo build -p ard-host --release
-cp target/release/ard-host dist/ard-host
-cargo clean
-./dist/ard-host --output 0 --port 48100
+git clone https://github.com/arifianilhamnrr/ard.git
+cd ard
+chmod +x scripts/install-macos.sh
+./scripts/install-macos.sh            # build + install + cargo clean
+# or install with login auto-start:
+./scripts/install-macos.sh --autostart
 ```
-Grant **Screen Recording** and **Accessibility** permissions when prompted in macOS System Settings. For portrait/landscape virtual display resizing on macOS, pairing `ard-host` with a virtual display (e.g. BetterDisplay) works automatically.
-
-### 3. Rebuild Everything (Linux + Android APK)
+Run manually with the **built-in virtual monitor** (no BetterDisplay needed!):
 ```bash
-./scripts/build-all.sh --install
+~/.local/bin/ard-host --output virtual --port 48100
 ```
-(Automatically runs `cargo clean` after copying `dist/ard-host` and `libard_core.so`.)
+Or mirror your physical screen instead:
+```bash
+~/.local/bin/ard-host --output main --port 48100
+```
+- **Permissions (first run only):** Grant **Screen Recording** and **Accessibility** to your Terminal / `ard-host` in **System Settings → Privacy & Security**.
+- **Wi-Fi Pairing:** Works out of the box via macOS built-in `dns-sd` (mDNS) + UDP `48101` — enter the 4-digit PIN printed in terminal (or `~/Library/Logs/ard-host.log`) once on the tablet.
+- **USB Cable Mode (optional):** `brew install android-platform-tools` so `ard-host` can automatically maintain `adb reverse tcp:48100 tcp:48100`.
+
+### 3. Rebuild Everything (Linux + Slim Android APK)
+```bash
+./scripts/build-all.sh --push
+```
+(Automatically runs `cargo clean` after copying `dist/ard-host` and `libard_core.so`, and outputs a ~2.6 MB R8-minified APK.)
