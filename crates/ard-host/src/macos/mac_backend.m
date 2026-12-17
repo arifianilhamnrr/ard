@@ -1,0 +1,635 @@
+#import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
+#import <VideoToolbox/VideoToolbox.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <ApplicationServices/ApplicationServices.h>
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdatomic.h>
+
+typedef void (*ArdMacFrameCallback)(
+    void *user_data,
+    const uint8_t *data,
+    int len,
+    uint64_t pts_us,
+    int is_keyframe
+);
+
+/* ===================== DISPLAY SELECTION & MODE SWITCH ===================== */
+
+uint32_t ard_mac_resolve_display_id(const char *selector) {
+    CGDirectDisplayID displays[16];
+    uint32_t count = 0;
+    if (CGGetOnlineDisplayList(16, displays, &count) != kCGErrorSuccess || count == 0) {
+        return CGMainDisplayID();
+    }
+
+    if (selector && selector[0] != '\0') {
+        /* Allow passing numeric display index (0, 1, ...) or direct CGDirectDisplayID */
+        char *end = NULL;
+        long val = strtol(selector, &end, 10);
+        if (end != selector && *end == '\0') {
+            if (val >= 0 && (uint32_t)val < count) {
+                return displays[val];
+            }
+            for (uint32_t i = 0; i < count; i++) {
+                if (displays[i] == (CGDirectDisplayID)val) {
+                    return displays[i];
+                }
+            }
+        }
+    }
+
+    /* Default: prefer a secondary/virtual display if available, else main display */
+    if (count > 1) {
+        for (uint32_t i = 0; i < count; i++) {
+            if (displays[i] != CGMainDisplayID()) {
+                return displays[i];
+            }
+        }
+    }
+    return CGMainDisplayID();
+}
+
+void ard_mac_configure_display(uint32_t display_id, int req_w, int req_h, int req_fps) {
+    NSDictionary *opts = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes : @YES };
+    CFArrayRef modes = CGDisplayCopyAllDisplayModes(display_id, (__bridge CFDictionaryRef)opts);
+    if (!modes) return;
+
+    CGDisplayModeRef best = NULL;
+    int best_score = INT32_MAX;
+    CFIndex n = CFArrayGetCount(modes);
+    for (CFIndex i = 0; i < n; i++) {
+        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        int pw = (int)CGDisplayModeGetPixelWidth(m);
+        int ph = (int)CGDisplayModeGetPixelHeight(m);
+        int lw = (int)CGDisplayModeGetWidth(m);
+        int lh = (int)CGDisplayModeGetHeight(m);
+
+        /* Match orientation first (important for auto-rotate with BetterDisplay virtual monitor!) */
+        int want_portrait = (req_h > req_w);
+        int mode_portrait = (ph > pw);
+        if (want_portrait != mode_portrait) continue;
+
+        /* Prefer exact pixel match, then logical match */
+        int diff_px = abs(pw - req_w) + abs(ph - req_h);
+        int diff_log = abs(lw - req_w) + abs(lh - req_h);
+        int diff = diff_px < diff_log ? diff_px : diff_log;
+
+        double rate = CGDisplayModeGetRefreshRate(m);
+        int rate_pen = (rate > 1.0) ? (int)fabs(rate - (double)req_fps) * 4 : 0;
+        int score = diff * 10 + rate_pen;
+
+        if (score < best_score) {
+            best_score = score;
+            best = m;
+        }
+    }
+
+    /* Apply only if reasonably close (e.g. virtual display supports the orientation/size) */
+    if (best && best_score < 2000) {
+        CGDisplayConfigRef cfg = NULL;
+        if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess) {
+            if (CGConfigureDisplayWithDisplayMode(cfg, display_id, best, NULL) == kCGErrorSuccess) {
+                CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+            } else {
+                CGCancelDisplayConfiguration(cfg);
+            }
+        }
+    }
+
+    CFRelease(modes);
+}
+
+/* ===================== SCREENCAPTUREKIT + VIDEOTOOLBOX ===================== */
+
+@class ArdScOutputDelegate;
+
+typedef struct ArdMacStream {
+    uint32_t display_id;
+    int width;
+    int height;
+    int fps;
+    int bitrate_kbps;
+    int codec_id; /* 0 = H264, 1 = HEVC */
+
+    VTCompressionSessionRef vt_session;
+    SCStream *sc_stream;
+    ArdScOutputDelegate *delegate;
+    dispatch_queue_t capture_queue;
+
+    ArdMacFrameCallback callback;
+    void *user_data;
+
+    _Atomic int force_idr;
+    _Atomic int stopping;
+    uint64_t start_mach_ns;
+} ArdMacStream;
+
+static void append_start_code(NSMutableData *buf) {
+    static const uint8_t sc[4] = {0x00, 0x00, 0x00, 0x01};
+    [buf appendBytes:sc length:4];
+}
+
+static void vt_output_callback(
+    void *outputCallbackRefCon,
+    void *sourceFrameRefCon,
+    OSStatus status,
+    VTEncodeInfoFlags infoFlags,
+    CMSampleBufferRef sampleBuffer
+) {
+    ArdMacStream *s = (ArdMacStream *)outputCallbackRefCon;
+    if (!s || atomic_load(&s->stopping) || status != noErr || !sampleBuffer) return;
+    if (!CMSampleBufferDataIsReady(sampleBuffer)) return;
+
+    int is_keyframe = 1;
+    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+    if (attachments && CFArrayGetCount(attachments) > 0) {
+        CFDictionaryRef dict = (CFDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
+        CFBooleanRef not_sync = NULL;
+        if (CFDictionaryGetValueIfPresent(dict, kCMSampleAttachmentKey_NotSync, (const void **)&not_sync)) {
+            if (not_sync == kCFBooleanTrue) {
+                is_keyframe = 0;
+            }
+        }
+    }
+
+    NSMutableData *annexb = [[NSMutableData alloc] initWithCapacity:131072];
+
+    /* Prepend VPS/SPS/PPS on every IDR keyframe so Android MediaCodec can always recover/reconfigure cleanly */
+    if (is_keyframe) {
+        CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
+        if (fmt) {
+            if (s->codec_id == 1) {
+                /* HEVC: VPS (0), SPS (1), PPS (2) */
+                size_t ps_count = 0;
+                if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, 0, NULL, NULL, &ps_count, NULL) == noErr) {
+                    for (size_t i = 0; i < ps_count; i++) {
+                        const uint8_t *ps = NULL;
+                        size_t ps_len = 0;
+                        if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, i, &ps, &ps_len, NULL, NULL) == noErr && ps && ps_len > 0) {
+                            append_start_code(annexb);
+                            [annexb appendBytes:ps length:ps_len];
+                        }
+                    }
+                }
+            } else {
+                /* H.264: SPS (0), PPS (1) */
+                size_t ps_count = 0;
+                if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, 0, NULL, NULL, &ps_count, NULL) == noErr) {
+                    for (size_t i = 0; i < ps_count; i++) {
+                        const uint8_t *ps = NULL;
+                        size_t ps_len = 0;
+                        if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, i, &ps, &ps_len, NULL, NULL) == noErr && ps && ps_len > 0) {
+                            append_start_code(annexb);
+                            [annexb appendBytes:ps length:ps_len];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* Convert AVCC/HVCC 4-byte length-prefixed NALUs into Annex-B stream */
+    CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sampleBuffer);
+    if (!block) return;
+    size_t total_len = 0;
+    char *data_ptr = NULL;
+    if (CMBlockBufferGetDataPointer(block, 0, NULL, &total_len, &data_ptr) != kCMBlockBufferNoErr || !data_ptr) {
+        return;
+    }
+
+    size_t offset = 0;
+    while (offset + 4 <= total_len) {
+        uint32_t nalu_len = 0;
+        memcpy(&nalu_len, data_ptr + offset, 4);
+        nalu_len = CFSwapInt32BigToHost(nalu_len);
+        offset += 4;
+        if (nalu_len == 0 || offset + nalu_len > total_len) break;
+        append_start_code(annexb);
+        [annexb appendBytes:(data_ptr + offset) length:nalu_len];
+        offset += nalu_len;
+    }
+
+    if (annexb.length > 0 && s->callback) {
+        CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+        uint64_t pts_us = CMTIME_IS_VALID(pts)
+            ? (uint64_t)(CMTimeGetSeconds(pts) * 1000000.0)
+            : 0;
+        s->callback(s->user_data, (const uint8_t *)annexb.bytes, (int)annexb.length, pts_us, is_keyframe);
+    }
+}
+
+@interface ArdScOutputDelegate : NSObject <SCStreamOutput, SCStreamDelegate>
+@property (nonatomic, assign) ArdMacStream *owner;
+@end
+
+@implementation ArdScOutputDelegate
+
+- (void)stream:(SCStream *)stream
+didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+        ofType:(SCStreamOutputType)type {
+    if (type != SCStreamOutputTypeScreen || !self.owner) return;
+    ArdMacStream *s = self.owner;
+    if (atomic_load(&s->stopping) || !s->vt_session) return;
+
+    CVImageBufferRef img_buf = CMSampleBufferGetImageBuffer(sampleBuffer);
+    if (!img_buf) return;
+
+    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+    CMTime dur = CMTimeMake(1, s->fps > 0 ? s->fps : 60);
+
+    NSDictionary *frameProps = nil;
+    if (atomic_exchange(&s->force_idr, 0) != 0) {
+        frameProps = @{ (__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame : @YES };
+    }
+
+    VTCompressionSessionEncodeFrame(
+        s->vt_session,
+        img_buf,
+        pts,
+        dur,
+        (__bridge CFDictionaryRef)frameProps,
+        NULL,
+        NULL
+    );
+}
+
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    if (error) {
+        NSLog(@"[ard-mac] SCStream stopped with error: %@", error);
+    }
+}
+
+@end
+
+ArdMacStream *ard_mac_stream_create(
+    uint32_t display_id,
+    int width,
+    int height,
+    int fps,
+    int bitrate_kbps,
+    int codec_id,
+    ArdMacFrameCallback cb,
+    void *user_data
+) {
+    @autoreleasepool {
+        ArdMacStream *s = (ArdMacStream *)calloc(1, sizeof(ArdMacStream));
+        if (!s) return NULL;
+        s->display_id = display_id;
+        s->width = width;
+        s->height = height;
+        s->fps = fps > 0 ? fps : 60;
+        s->bitrate_kbps = bitrate_kbps > 0 ? bitrate_kbps : 20000;
+        s->codec_id = codec_id;
+        s->callback = cb;
+        s->user_data = user_data;
+        atomic_store(&s->force_idr, 1);
+        atomic_store(&s->stopping, 0);
+
+        /* 1. Create VideoToolbox hardware encoder session */
+        CMVideoCodecType vt_codec = (codec_id == 1) ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
+        NSDictionary *encSpec = @{
+            (__bridge NSString *)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder : @YES
+        };
+
+        OSStatus st = VTCompressionSessionCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            vt_codec,
+            (__bridge CFDictionaryRef)encSpec,
+            NULL,
+            NULL,
+            vt_output_callback,
+            s,
+            &s->vt_session
+        );
+        if (st != noErr || !s->vt_session) {
+            NSLog(@"[ard-mac] VTCompressionSessionCreate failed: %d", (int)st);
+            free(s);
+            return NULL;
+        }
+
+        VTSessionSetProperty(s->vt_session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+        VTSessionSetProperty(s->vt_session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+        VTSessionSetProperty(
+            s->vt_session,
+            kVTCompressionPropertyKey_ProfileLevel,
+            (codec_id == 1) ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_Main_AutoLevel
+        );
+        int gop = s->fps * 600; /* Lossless TCP: avoid periodic 2s IDR micro-stutters on Wi-Fi */
+        VTSessionSetProperty(s->vt_session, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFTypeRef)@(gop));
+        VTSessionSetProperty(s->vt_session, kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFTypeRef)@(s->fps));
+        int64_t bps = (int64_t)s->bitrate_kbps * 1000LL;
+        VTSessionSetProperty(s->vt_session, kVTCompressionPropertyKey_AverageBitRate, (__bridge CFTypeRef)@(bps));
+        NSArray *limits = @[ @(bps / 8), @(1.0) ];
+        VTSessionSetProperty(s->vt_session, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFTypeRef)limits);
+        VTCompressionSessionPrepareToEncodeFrames(s->vt_session);
+
+        /* 2. Acquire SCDisplay via ScreenCaptureKit */
+        __block SCDisplay *targetDisplay = nil;
+        __block NSError *contentErr = nil;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+
+        [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *content, NSError *error) {
+            if (error) {
+                contentErr = error;
+            } else {
+                for (SCDisplay *d in content.displays) {
+                    if (d.displayID == display_id) {
+                        targetDisplay = d;
+                        break;
+                    }
+                }
+                if (!targetDisplay && content.displays.count > 0) {
+                    targetDisplay = content.displays.firstObject;
+                }
+            }
+            dispatch_semaphore_signal(sem);
+        }];
+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC));
+
+        if (!targetDisplay) {
+            NSLog(@"[ard-mac] Could not access SCDisplay (err=%@). Grant Screen Recording permission.", contentErr);
+            VTCompressionSessionInvalidate(s->vt_session);
+            CFRelease(s->vt_session);
+            free(s);
+            return NULL;
+        }
+
+        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:targetDisplay excludingWindows:@[]];
+        SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+        cfg.width = (size_t)width;
+        cfg.height = (size_t)height;
+        cfg.minimumFrameInterval = CMTimeMake(1, s->fps);
+        cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        cfg.showsCursor = YES;
+        cfg.queueDepth = 2;
+
+        s->delegate = [[ArdScOutputDelegate alloc] init];
+        s->delegate.owner = s;
+        s->capture_queue = dispatch_queue_create("com.ard.mac.capture", DISPATCH_QUEUE_SERIAL);
+
+        s->sc_stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:s->delegate];
+        NSError *addErr = nil;
+        if (![s->sc_stream addStreamOutput:s->delegate
+                                      type:SCStreamOutputTypeScreen
+                        sampleHandlerQueue:s->capture_queue
+                                     error:&addErr]) {
+            NSLog(@"[ard-mac] addStreamOutput failed: %@", addErr);
+            VTCompressionSessionInvalidate(s->vt_session);
+            CFRelease(s->vt_session);
+            free(s);
+            return NULL;
+        }
+
+        __block NSError *startErr = nil;
+        dispatch_semaphore_t startSem = dispatch_semaphore_create(0);
+        [s->sc_stream startCaptureWithCompletionHandler:^(NSError *error) {
+            startErr = error;
+            dispatch_semaphore_signal(startSem);
+        }];
+        dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC));
+
+        if (startErr) {
+            NSLog(@"[ard-mac] SCStream startCapture failed: %@", startErr);
+            VTCompressionSessionInvalidate(s->vt_session);
+            CFRelease(s->vt_session);
+            free(s);
+            return NULL;
+        }
+
+        return s;
+    }
+}
+
+void ard_mac_stream_force_idr(ArdMacStream *s) {
+    if (!s) return;
+    atomic_store(&s->force_idr, 1);
+}
+
+void ard_mac_stream_destroy(ArdMacStream *s) {
+    if (!s) return;
+    @autoreleasepool {
+        atomic_store(&s->stopping, 1);
+        if (s->sc_stream) {
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            [s->sc_stream stopCaptureWithCompletionHandler:^(NSError *error) {
+                dispatch_semaphore_signal(sem);
+            }];
+            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC));
+            s->sc_stream = nil;
+        }
+        if (s->delegate) {
+            s->delegate.owner = NULL;
+            s->delegate = nil;
+        }
+        if (s->vt_session) {
+            VTCompressionSessionCompleteFrames(s->vt_session, kCMTimeInvalid);
+            VTCompressionSessionInvalidate(s->vt_session);
+            CFRelease(s->vt_session);
+            s->vt_session = NULL;
+        }
+        s->capture_queue = nil;
+        free(s);
+    }
+}
+
+/* ===================== COREGRAPHICS INPUT INJECTION ===================== */
+
+static CGPoint g_last_pos = {0, 0};
+static int g_left_down = 0;
+static int g_right_down = 0;
+static CGEventFlags g_mod_flags = 0;
+
+void ard_mac_pointer_abs(uint32_t display_id, float x_norm, float y_norm) {
+    CGRect bounds = CGDisplayBounds(display_id);
+    if (x_norm < 0.0f) x_norm = 0.0f;
+    if (x_norm > 1.0f) x_norm = 1.0f;
+    if (y_norm < 0.0f) y_norm = 0.0f;
+    if (y_norm > 1.0f) y_norm = 1.0f;
+
+    CGPoint pt = CGPointMake(
+        bounds.origin.x + (double)x_norm * bounds.size.width,
+        bounds.origin.y + (double)y_norm * bounds.size.height
+    );
+    g_last_pos = pt;
+
+    CGEventType ev_type = g_left_down ? kCGEventLeftMouseDragged
+                        : (g_right_down ? kCGEventRightMouseDragged : kCGEventMouseMoved);
+    CGMouseButton btn = g_left_down ? kCGMouseButtonLeft : kCGMouseButtonRight;
+    CGEventRef ev = CGEventCreateMouseEvent(NULL, ev_type, pt, btn);
+    if (ev) {
+        CGEventPost(kCGHIDEventTap, ev);
+        CFRelease(ev);
+    }
+}
+
+void ard_mac_pointer_rel(uint32_t display_id, float dx, float dy) {
+    CGRect bounds = CGDisplayBounds(display_id);
+    CGPoint pt = CGPointMake(g_last_pos.x + dx, g_last_pos.y + dy);
+    if (pt.x < bounds.origin.x) pt.x = bounds.origin.x;
+    if (pt.x > bounds.origin.x + bounds.size.width - 1) pt.x = bounds.origin.x + bounds.size.width - 1;
+    if (pt.y < bounds.origin.y) pt.y = bounds.origin.y;
+    if (pt.y > bounds.origin.y + bounds.size.height - 1) pt.y = bounds.origin.y + bounds.size.height - 1;
+    g_last_pos = pt;
+
+    CGEventType ev_type = g_left_down ? kCGEventLeftMouseDragged
+                        : (g_right_down ? kCGEventRightMouseDragged : kCGEventMouseMoved);
+    CGMouseButton btn = g_left_down ? kCGMouseButtonLeft : kCGMouseButtonRight;
+    CGEventRef ev = CGEventCreateMouseEvent(NULL, ev_type, pt, btn);
+    if (ev) {
+        CGEventPost(kCGHIDEventTap, ev);
+        CFRelease(ev);
+    }
+}
+
+void ard_mac_pointer_btn(uint32_t display_id, uint32_t linux_btn, int pressed) {
+    CGEventType ev_type;
+    CGMouseButton btn;
+    if (linux_btn == 272) { /* BTN_LEFT */
+        g_left_down = pressed ? 1 : 0;
+        btn = kCGMouseButtonLeft;
+        ev_type = pressed ? kCGEventLeftMouseDown : kCGEventLeftMouseUp;
+    } else if (linux_btn == 273) { /* BTN_RIGHT */
+        g_right_down = pressed ? 1 : 0;
+        btn = kCGMouseButtonRight;
+        ev_type = pressed ? kCGEventRightMouseDown : kCGEventRightMouseUp;
+    } else { /* BTN_MIDDLE */
+        btn = kCGMouseButtonCenter;
+        ev_type = pressed ? kCGEventOtherMouseDown : kCGEventOtherMouseUp;
+    }
+    CGEventRef ev = CGEventCreateMouseEvent(NULL, ev_type, g_last_pos, btn);
+    if (ev) {
+        CGEventPost(kCGHIDEventTap, ev);
+        CFRelease(ev);
+    }
+}
+
+void ard_mac_pointer_scroll(float dx, float dy) {
+    int32_t vy = (int32_t)(-dy * 2.0f);
+    int32_t vx = (int32_t)(-dx * 2.0f);
+    CGEventRef ev = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, vy, vx);
+    if (ev) {
+        CGEventPost(kCGHIDEventTap, ev);
+        CFRelease(ev);
+    }
+}
+
+/* Translate Linux evdev keycode to macOS virtual CGKeyCode */
+static int evdev_to_macos_keycode(uint32_t k) {
+    switch (k) {
+        case 1: return 0x35;   /* ESC */
+        case 2: return 0x12;   /* 1 */
+        case 3: return 0x13;   /* 2 */
+        case 4: return 0x14;   /* 3 */
+        case 5: return 0x15;   /* 4 */
+        case 6: return 0x17;   /* 5 */
+        case 7: return 0x16;   /* 6 */
+        case 8: return 0x1A;   /* 7 */
+        case 9: return 0x1C;   /* 8 */
+        case 10: return 0x19;  /* 9 */
+        case 11: return 0x1D;  /* 0 */
+        case 12: return 0x1B;  /* MINUS */
+        case 13: return 0x18;  /* EQUAL */
+        case 14: return 0x33;  /* BACKSPACE */
+        case 15: return 0x30;  /* TAB */
+        case 16: return 0x0C;  /* Q */
+        case 17: return 0x0D;  /* W */
+        case 18: return 0x0E;  /* E */
+        case 19: return 0x0F;  /* R */
+        case 20: return 0x11;  /* T */
+        case 21: return 0x10;  /* Y */
+        case 22: return 0x20;  /* U */
+        case 23: return 0x22;  /* I */
+        case 24: return 0x1F;  /* O */
+        case 25: return 0x23;  /* P */
+        case 26: return 0x21;  /* LEFTBRACE */
+        case 27: return 0x1E;  /* RIGHTBRACE */
+        case 28: return 0x24;  /* ENTER */
+        case 29: return 0x3B;  /* LEFTCTRL */
+        case 30: return 0x00;  /* A */
+        case 31: return 0x01;  /* S */
+        case 32: return 0x02;  /* D */
+        case 33: return 0x03;  /* F */
+        case 34: return 0x05;  /* G */
+        case 35: return 0x04;  /* H */
+        case 36: return 0x26;  /* J */
+        case 37: return 0x28;  /* K */
+        case 38: return 0x25;  /* L */
+        case 39: return 0x29;  /* SEMICOLON */
+        case 40: return 0x27;  /* APOSTROPHE */
+        case 41: return 0x32;  /* GRAVE */
+        case 42: return 0x38;  /* LEFTSHIFT */
+        case 43: return 0x2A;  /* BACKSLASH */
+        case 44: return 0x06;  /* Z */
+        case 45: return 0x07;  /* X */
+        case 46: return 0x08;  /* C */
+        case 47: return 0x09;  /* V */
+        case 48: return 0x0B;  /* B */
+        case 49: return 0x2D;  /* N */
+        case 50: return 0x2E;  /* M */
+        case 51: return 0x2B;  /* COMMA */
+        case 52: return 0x2F;  /* DOT */
+        case 53: return 0x2C;  /* SLASH */
+        case 54: return 0x3C;  /* RIGHTSHIFT */
+        case 56: return 0x3A;  /* LEFTALT / Option */
+        case 57: return 0x31;  /* SPACE */
+        case 58: return 0x39;  /* CAPSLOCK */
+        case 59: return 0x7A;  /* F1 */
+        case 60: return 0x78;  /* F2 */
+        case 61: return 0x63;  /* F3 */
+        case 62: return 0x76;  /* F4 */
+        case 63: return 0x60;  /* F5 */
+        case 64: return 0x61;  /* F6 */
+        case 65: return 0x62;  /* F7 */
+        case 66: return 0x64;  /* F8 */
+        case 67: return 0x65;  /* F9 */
+        case 68: return 0x6D;  /* F10 */
+        case 87: return 0x67;  /* F11 */
+        case 88: return 0x6F;  /* F12 */
+        case 97: return 0x3E;  /* RIGHTCTRL */
+        case 100: return 0x3D; /* RIGHTALT */
+        case 102: return 0x73; /* HOME */
+        case 103: return 0x7E; /* UP */
+        case 104: return 0x74; /* PAGEUP */
+        case 105: return 0x7B; /* LEFT */
+        case 106: return 0x7C; /* RIGHT */
+        case 107: return 0x77; /* END */
+        case 108: return 0x7D; /* DOWN */
+        case 109: return 0x79; /* PAGEDOWN */
+        case 111: return 0x75; /* FORWARD DELETE */
+        case 125: return 0x37; /* LEFTMETA / Command */
+        case 126: return 0x36; /* RIGHTMETA / Command */
+        default: return -1;
+    }
+}
+
+void ard_mac_key_event(uint32_t evdev_keycode, int pressed) {
+    int vk = evdev_to_macos_keycode(evdev_keycode);
+    if (vk < 0) return;
+
+    /* Update sticky modifier flags */
+    CGEventFlags mod = 0;
+    if (evdev_keycode == 42 || evdev_keycode == 54) mod = kCGEventFlagMaskShift;
+    else if (evdev_keycode == 29 || evdev_keycode == 97) mod = kCGEventFlagMaskControl;
+    else if (evdev_keycode == 56 || evdev_keycode == 100) mod = kCGEventFlagMaskAlternate;
+    else if (evdev_keycode == 125 || evdev_keycode == 126) mod = kCGEventFlagMaskCommand;
+
+    if (mod != 0) {
+        if (pressed) g_mod_flags |= mod;
+        else g_mod_flags &= ~mod;
+    }
+
+    CGEventRef ev = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)vk, pressed != 0);
+    if (ev) {
+        CGEventSetFlags(ev, g_mod_flags);
+        CGEventPost(kCGHIDEventTap, ev);
+        CFRelease(ev);
+    }
+}

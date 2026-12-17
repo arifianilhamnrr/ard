@@ -1,0 +1,18 @@
+[package]
+name = "ard-android-core"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "ard_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ard-proto = { path = "../ard-proto" }
+jni = "0.21"
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.14"
