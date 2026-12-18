@@ -16,20 +16,25 @@ class TouchInputHandler(
     private val getTouchMode: () -> String,
     private val mapToNormalized: (Float, Float) -> Pair<Float, Float>?,
     private val onDragArmed: () -> Unit = {},
+    private val onRightClickHaptic: () -> Unit = {},
     private val onToggleHud: () -> Unit = {},
 ) {
     private enum class DirectGesture {
         IDLE,
-        PENDING,        // Finger down, deciding between tap / 1-finger scroll / hold-to-drag
-        SCROLL_1F,      // Immediate 1-finger swipe -> natural scroll (+ momentum fling)
-        DRAG_HOLD,      // Held still for 260ms -> left button held for text select / drag
-        TWO_FINGER,     // 2-finger scroll or 2-finger tap (right click)
-        THREE_FINGER,   // 3-finger tap -> toggle/show FPS HUD bar
+        PENDING,          // 0..260ms: deciding between tap / 1-finger scroll / hold
+        SCROLL_1F,        // Immediate 1-finger swipe -> natural scroll (+ momentum fling)
+        DRAG_READY,       // 260..650ms held still: move now -> drag; keep holding -> right click
+        DRAG_ACTIVE,      // Left button held while moving (text select / window drag)
+        RIGHT_CLICK_DONE, // Held >= 650ms still -> right click emitted
+        TWO_FINGER,       // 2-finger scroll or 2-finger tap (right click)
+        THREE_FINGER,     // 3-finger tap -> toggle/show FPS HUD bar
     }
 
     companion object {
         private const val HOLD_DRAG_MS = 260L
+        private const val HOLD_RIGHT_CLICK_MS = 650L
         private const val MOVE_SLOP_PX = 14.0
+        private const val DRAG_START_SLOP_PX = 10.0
         private const val SCROLL_GAIN_1F = 0.28f
         private const val SCROLL_GAIN_2F = 0.28f
         private const val FLING_DECAY = 0.89f
@@ -47,6 +52,8 @@ class TouchInputHandler(
     private var twoFingerActive = false
     private var twoFingerMoved = false
     private var threeFingerActive = false
+    private var trackpadDragReady = false
+    private var trackpadRightClicked = false
     private var lastScrollY = 0f
     private var lastScrollX = 0f
     private var leftButtonDown = false
@@ -78,21 +85,40 @@ class TouchInputHandler(
 
     private val holdDragRunnable = Runnable {
         if (directState == DirectGesture.PENDING && !moved && getTouchMode() == "direct") {
-            directState = DirectGesture.DRAG_HOLD
-            mapToNormalized(lastX, lastY)?.let { (nx, ny) ->
+            directState = DirectGesture.DRAG_READY
+            onDragArmed()
+            // If finger keeps staying still another ~390ms (650ms total), fire Right Click!
+            handler.postDelayed(holdRightClickRunnable, HOLD_RIGHT_CLICK_MS - HOLD_DRAG_MS)
+        }
+    }
+
+    private val holdRightClickRunnable = Runnable {
+        if (directState == DirectGesture.DRAG_READY && !moved && getTouchMode() == "direct") {
+            directState = DirectGesture.RIGHT_CLICK_DONE
+            mapToNormalized(downX, downY)?.let { (nx, ny) ->
                 ArdCore.nativePointerAbs(nx, ny)
-                ArdCore.nativePointerBtn(LinuxButtons.BTN_LEFT, true)
-                leftButtonDown = true
-                onDragArmed()
+                ArdCore.nativePointerBtn(LinuxButtons.BTN_RIGHT, true)
+                ArdCore.nativePointerBtn(LinuxButtons.BTN_RIGHT, false)
+                onRightClickHaptic()
             }
         }
     }
 
     private val trackpadHoldDragRunnable = Runnable {
         if (!moved && !twoFingerActive && !threeFingerActive && !leftButtonDown && getTouchMode() == "trackpad") {
-            ArdCore.nativePointerBtn(LinuxButtons.BTN_LEFT, true)
-            leftButtonDown = true
+            trackpadDragReady = true
             onDragArmed()
+            handler.postDelayed(trackpadRightClickRunnable, HOLD_RIGHT_CLICK_MS - HOLD_DRAG_MS)
+        }
+    }
+
+    private val trackpadRightClickRunnable = Runnable {
+        if (trackpadDragReady && !moved && !twoFingerActive && !threeFingerActive && getTouchMode() == "trackpad") {
+            trackpadDragReady = false
+            trackpadRightClicked = true
+            ArdCore.nativePointerBtn(LinuxButtons.BTN_RIGHT, true)
+            ArdCore.nativePointerBtn(LinuxButtons.BTN_RIGHT, false)
+            onRightClickHaptic()
         }
     }
 
@@ -105,11 +131,16 @@ class TouchInputHandler(
         }
     }
 
+    private fun cancelDirectTimers() {
+        handler.removeCallbacks(holdDragRunnable)
+        handler.removeCallbacks(holdRightClickRunnable)
+    }
+
     private fun handleDirectTouch(ev: MotionEvent): Boolean {
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 stopFling()
-                handler.removeCallbacks(holdDragRunnable)
+                cancelDirectTimers()
                 downX = ev.x
                 downY = ev.y
                 lastX = ev.x
@@ -121,9 +152,10 @@ class TouchInputHandler(
                 directState = DirectGesture.PENDING
 
                 // Position cursor immediately without pressing BTN_LEFT yet:
-                // - Fast swipe -> 1-finger scroll (no accidental text highlight!)
-                // - Quick tap  -> clean Left Click on ACTION_UP
-                // - Hold 260ms -> haptic tick + BTN_LEFT down for drag / text select
+                // - Fast swipe (<260ms)       -> 1-finger scroll + fling
+                // - Quick tap                 -> Left Click
+                // - Hold 260ms + move         -> Drag / text selection (BTN_LEFT held)
+                // - Hold 650ms without moving -> Right Click!
                 mapToNormalized(ev.x, ev.y)?.let { (nx, ny) ->
                     ArdCore.nativePointerAbs(nx, ny)
                 }
@@ -132,7 +164,7 @@ class TouchInputHandler(
 
             MotionEvent.ACTION_POINTER_DOWN -> {
                 stopFling()
-                handler.removeCallbacks(holdDragRunnable)
+                cancelDirectTimers()
                 if (leftButtonDown) {
                     ArdCore.nativePointerBtn(LinuxButtons.BTN_LEFT, false)
                     leftButtonDown = false
@@ -169,7 +201,7 @@ class TouchInputHandler(
                         if (dist > MOVE_SLOP_PX) {
                             // Finger moved before hold timer -> enter 1-finger natural scroll!
                             moved = true
-                            handler.removeCallbacks(holdDragRunnable)
+                            cancelDirectTimers()
                             directState = DirectGesture.SCROLL_1F
                             val dx = ev.x - lastX
                             val dy = ev.y - lastY
@@ -199,7 +231,27 @@ class TouchInputHandler(
                         }
                     }
 
-                    DirectGesture.DRAG_HOLD -> {
+                    DirectGesture.DRAG_READY -> {
+                        val dist = hypot((ev.x - downX).toDouble(), (ev.y - downY).toDouble())
+                        if (dist > DRAG_START_SLOP_PX) {
+                            // User held >= 260ms and started sliding -> activate Drag / text selection!
+                            moved = true
+                            cancelDirectTimers()
+                            directState = DirectGesture.DRAG_ACTIVE
+                            mapToNormalized(downX, downY)?.let { (nx, ny) ->
+                                ArdCore.nativePointerAbs(nx, ny)
+                                ArdCore.nativePointerBtn(LinuxButtons.BTN_LEFT, true)
+                                leftButtonDown = true
+                            }
+                            mapToNormalized(ev.x, ev.y)?.let { (nx, ny) ->
+                                ArdCore.nativePointerAbs(nx, ny)
+                            }
+                            lastX = ev.x
+                            lastY = ev.y
+                        }
+                    }
+
+                    DirectGesture.DRAG_ACTIVE -> {
                         mapToNormalized(ev.x, ev.y)?.let { (nx, ny) ->
                             ArdCore.nativePointerAbs(nx, ny)
                         }
@@ -207,7 +259,7 @@ class TouchInputHandler(
                         lastY = ev.y
                     }
 
-                    DirectGesture.THREE_FINGER, DirectGesture.IDLE -> Unit
+                    DirectGesture.RIGHT_CLICK_DONE, DirectGesture.THREE_FINGER, DirectGesture.IDLE -> Unit
                 }
             }
 
@@ -215,17 +267,16 @@ class TouchInputHandler(
                 if (directState == DirectGesture.THREE_FINGER && ev.pointerCount == 3) {
                     onToggleHud()
                 } else if (directState == DirectGesture.TWO_FINGER && ev.pointerCount == 2 && !twoFingerMoved) {
-                    // Two-finger tap -> right click
                     ArdCore.nativePointerBtn(LinuxButtons.BTN_RIGHT, true)
                     ArdCore.nativePointerBtn(LinuxButtons.BTN_RIGHT, false)
                 }
             }
 
             MotionEvent.ACTION_UP -> {
-                handler.removeCallbacks(holdDragRunnable)
+                cancelDirectTimers()
                 when (directState) {
-                    DirectGesture.PENDING -> {
-                        // Quick tap -> crisp Left Click at tapped point
+                    DirectGesture.PENDING, DirectGesture.DRAG_READY -> {
+                        // Quick tap or short tap without drag -> crisp Left Click
                         mapToNormalized(downX, downY)?.let { (nx, ny) ->
                             ArdCore.nativePointerAbs(nx, ny)
                             ArdCore.nativePointerBtn(LinuxButtons.BTN_LEFT, true)
@@ -233,7 +284,6 @@ class TouchInputHandler(
                         }
                     }
                     DirectGesture.SCROLL_1F -> {
-                        // Kick smooth inertia fling if finger was still moving fast at lift-off
                         val sinceMove = System.currentTimeMillis() - lastMoveTimeMs
                         if (sinceMove < 70L && hypot(velScrollX.toDouble(), velScrollY.toDouble()) > 1.6) {
                             velScrollX = velScrollX.coerceIn(-22f, 22f)
@@ -244,7 +294,7 @@ class TouchInputHandler(
                             velScrollY = 0f
                         }
                     }
-                    DirectGesture.DRAG_HOLD -> {
+                    DirectGesture.DRAG_ACTIVE -> {
                         if (leftButtonDown) {
                             ArdCore.nativePointerBtn(LinuxButtons.BTN_LEFT, false)
                             leftButtonDown = false
@@ -262,7 +312,7 @@ class TouchInputHandler(
 
             MotionEvent.ACTION_CANCEL -> {
                 stopFling()
-                handler.removeCallbacks(holdDragRunnable)
+                cancelDirectTimers()
                 if (leftButtonDown) {
                     ArdCore.nativePointerBtn(LinuxButtons.BTN_LEFT, false)
                     leftButtonDown = false
@@ -273,11 +323,16 @@ class TouchInputHandler(
         return true
     }
 
+    private fun cancelTrackpadTimers() {
+        handler.removeCallbacks(trackpadHoldDragRunnable)
+        handler.removeCallbacks(trackpadRightClickRunnable)
+    }
+
     private fun handleTrackpad(ev: MotionEvent): Boolean {
         val gain = 1.35f
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                handler.removeCallbacks(trackpadHoldDragRunnable)
+                cancelTrackpadTimers()
                 downX = ev.x
                 downY = ev.y
                 lastX = ev.x
@@ -287,11 +342,14 @@ class TouchInputHandler(
                 twoFingerActive = false
                 twoFingerMoved = false
                 threeFingerActive = false
-                handler.postDelayed(trackpadHoldDragRunnable, 300L)
+                trackpadDragReady = false
+                trackpadRightClicked = false
+                handler.postDelayed(trackpadHoldDragRunnable, HOLD_DRAG_MS)
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
-                handler.removeCallbacks(trackpadHoldDragRunnable)
+                cancelTrackpadTimers()
+                trackpadDragReady = false
                 if (leftButtonDown) {
                     ArdCore.nativePointerBtn(LinuxButtons.BTN_LEFT, false)
                     leftButtonDown = false
@@ -308,7 +366,7 @@ class TouchInputHandler(
             }
 
             MotionEvent.ACTION_MOVE -> {
-                if (threeFingerActive) return true
+                if (threeFingerActive || trackpadRightClicked) return true
                 if (twoFingerActive && ev.pointerCount >= 2) {
                     val cx = (ev.getX(0) + ev.getX(1)) * 0.5f
                     val cy = (ev.getY(0) + ev.getY(1)) * 0.5f
@@ -325,7 +383,12 @@ class TouchInputHandler(
                     val dy = ev.y - lastY
                     if (hypot((ev.x - downX).toDouble(), (ev.y - downY).toDouble()) > 10.0) {
                         moved = true
-                        handler.removeCallbacks(trackpadHoldDragRunnable)
+                        cancelTrackpadTimers()
+                        if (trackpadDragReady && !leftButtonDown) {
+                            trackpadDragReady = false
+                            ArdCore.nativePointerBtn(LinuxButtons.BTN_LEFT, true)
+                            leftButtonDown = true
+                        }
                     }
                     if (dx != 0f || dy != 0f) {
                         ArdCore.nativePointerRel(dx * gain, dy * gain)
@@ -345,11 +408,14 @@ class TouchInputHandler(
             }
 
             MotionEvent.ACTION_UP -> {
-                handler.removeCallbacks(trackpadHoldDragRunnable)
+                cancelTrackpadTimers()
+                trackpadDragReady = false
                 if (leftButtonDown) {
                     ArdCore.nativePointerBtn(LinuxButtons.BTN_LEFT, false)
                     leftButtonDown = false
-                } else if (!twoFingerActive && !threeFingerActive && !moved && (System.currentTimeMillis() - downTime) < 260) {
+                } else if (!twoFingerActive && !threeFingerActive && !trackpadRightClicked && !moved &&
+                    (System.currentTimeMillis() - downTime) < 600
+                ) {
                     ArdCore.nativePointerBtn(LinuxButtons.BTN_LEFT, true)
                     ArdCore.nativePointerBtn(LinuxButtons.BTN_LEFT, false)
                 }
@@ -358,7 +424,8 @@ class TouchInputHandler(
             }
 
             MotionEvent.ACTION_CANCEL -> {
-                handler.removeCallbacks(trackpadHoldDragRunnable)
+                cancelTrackpadTimers()
+                trackpadDragReady = false
                 if (leftButtonDown) {
                     ArdCore.nativePointerBtn(LinuxButtons.BTN_LEFT, false)
                     leftButtonDown = false

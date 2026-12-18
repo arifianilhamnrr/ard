@@ -109,6 +109,9 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
                 else Pair((x / sw).coerceIn(0f, 1f), (y / sh).coerceIn(0f, 1f))
             },
             onDragArmed = {
+                surfaceView.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+            },
+            onRightClickHaptic = {
                 surfaceView.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
             },
             onToggleHud = {
