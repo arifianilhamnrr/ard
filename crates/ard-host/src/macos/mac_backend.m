@@ -1036,73 +1036,71 @@ static void ard_mac_audio_push_frame(ArdMacAudio *a, int16_t l, int16_t r, uint6
 - (void)stream:(SCStream *)stream
 didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         ofType:(SCStreamOutputType)type {
-    if (@available(macOS 13.0, *)) {
-        if (type != SCStreamOutputTypeAudio || !self.owner) return;
-        ArdMacAudio *a = self.owner;
-        if (atomic_load(&a->stopping) || !sampleBuffer || !CMSampleBufferDataIsReady(sampleBuffer)) return;
+    if (type != SCStreamOutputTypeAudio || !self.owner) return;
+    ArdMacAudio *a = self.owner;
+    if (atomic_load(&a->stopping) || !sampleBuffer || !CMSampleBufferDataIsReady(sampleBuffer)) return;
 
-        CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
-        if (!fmt) return;
-        const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt);
-        if (!asbd || asbd->mFormatID != kAudioFormatLinearPCM) return;
+    CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
+    if (!fmt) return;
+    const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt);
+    if (!asbd || asbd->mFormatID != kAudioFormatLinearPCM) return;
 
-        CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
-        uint64_t pts_us = CMTIME_IS_VALID(pts) ? (uint64_t)(CMTimeGetSeconds(pts) * 1000000.0) : 0;
+    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+    uint64_t pts_us = CMTIME_IS_VALID(pts) ? (uint64_t)(CMTimeGetSeconds(pts) * 1000000.0) : 0;
 
-        char ablStorage[sizeof(AudioBufferList) + 4 * sizeof(AudioBuffer)];
-        AudioBufferList *abl = (AudioBufferList *)ablStorage;
-        CMBlockBufferRef blockBuf = NULL;
-        OSStatus st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-            sampleBuffer,
-            NULL,
-            abl,
-            sizeof(ablStorage),
-            kCFAllocatorDefault,
-            kCFAllocatorDefault,
-            kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
-            &blockBuf
-        );
-        if (st != noErr) {
-            if (blockBuf) CFRelease(blockBuf);
-            return;
-        }
-
-        int is_float = (asbd->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
-        int is_non_interleaved = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
-
-        if (is_float && is_non_interleaved && abl->mNumberBuffers >= 1) {
-            const float *left = (const float *)abl->mBuffers[0].mData;
-            const float *right = (abl->mNumberBuffers >= 2 && abl->mBuffers[1].mData)
-                ? (const float *)abl->mBuffers[1].mData
-                : left;
-            int frames = (int)(abl->mBuffers[0].mDataByteSize / sizeof(float));
-            if (left) {
-                for (int i = 0; i < frames; i++) {
-                    ard_mac_audio_push_frame(a, float_to_s16(left[i]), float_to_s16(right[i]), pts_us);
-                }
-            }
-        } else if (is_float && !is_non_interleaved && abl->mNumberBuffers >= 1 && abl->mBuffers[0].mData) {
-            const float *src = (const float *)abl->mBuffers[0].mData;
-            UInt32 ch = asbd->mChannelsPerFrame > 0 ? asbd->mChannelsPerFrame : 2;
-            int frames = (int)(abl->mBuffers[0].mDataByteSize / (sizeof(float) * ch));
-            for (int i = 0; i < frames; i++) {
-                float l = src[i * ch];
-                float r = (ch >= 2) ? src[i * ch + 1] : l;
-                ard_mac_audio_push_frame(a, float_to_s16(l), float_to_s16(r), pts_us);
-            }
-        } else if (!is_float && asbd->mBitsPerChannel == 16 && abl->mNumberBuffers >= 1 && abl->mBuffers[0].mData) {
-            const int16_t *src = (const int16_t *)abl->mBuffers[0].mData;
-            UInt32 ch = asbd->mChannelsPerFrame > 0 ? asbd->mChannelsPerFrame : 2;
-            int frames = (int)(abl->mBuffers[0].mDataByteSize / (sizeof(int16_t) * ch));
-            for (int i = 0; i < frames; i++) {
-                int16_t l = src[i * ch];
-                int16_t r = (ch >= 2) ? src[i * ch + 1] : l;
-                ard_mac_audio_push_frame(a, l, r, pts_us);
-            }
-        }
-
+    char ablStorage[sizeof(AudioBufferList) + 4 * sizeof(AudioBuffer)];
+    AudioBufferList *abl = (AudioBufferList *)ablStorage;
+    CMBlockBufferRef blockBuf = NULL;
+    OSStatus st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sampleBuffer,
+        NULL,
+        abl,
+        sizeof(ablStorage),
+        kCFAllocatorDefault,
+        kCFAllocatorDefault,
+        kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+        &blockBuf
+    );
+    if (st != noErr) {
         if (blockBuf) CFRelease(blockBuf);
+        return;
     }
+
+    int is_float = (asbd->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+    int is_non_interleaved = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+
+    if (is_float && is_non_interleaved && abl->mNumberBuffers >= 1) {
+        const float *left = (const float *)abl->mBuffers[0].mData;
+        const float *right = (abl->mNumberBuffers >= 2 && abl->mBuffers[1].mData)
+            ? (const float *)abl->mBuffers[1].mData
+            : left;
+        int frames = (int)(abl->mBuffers[0].mDataByteSize / sizeof(float));
+        if (left) {
+            for (int i = 0; i < frames; i++) {
+                ard_mac_audio_push_frame(a, float_to_s16(left[i]), float_to_s16(right[i]), pts_us);
+            }
+        }
+    } else if (is_float && !is_non_interleaved && abl->mNumberBuffers >= 1 && abl->mBuffers[0].mData) {
+        const float *src = (const float *)abl->mBuffers[0].mData;
+        UInt32 ch = asbd->mChannelsPerFrame > 0 ? asbd->mChannelsPerFrame : 2;
+        int frames = (int)(abl->mBuffers[0].mDataByteSize / (sizeof(float) * ch));
+        for (int i = 0; i < frames; i++) {
+            float l = src[i * ch];
+            float r = (ch >= 2) ? src[i * ch + 1] : l;
+            ard_mac_audio_push_frame(a, float_to_s16(l), float_to_s16(r), pts_us);
+        }
+    } else if (!is_float && asbd->mBitsPerChannel == 16 && abl->mNumberBuffers >= 1 && abl->mBuffers[0].mData) {
+        const int16_t *src = (const int16_t *)abl->mBuffers[0].mData;
+        UInt32 ch = asbd->mChannelsPerFrame > 0 ? asbd->mChannelsPerFrame : 2;
+        int frames = (int)(abl->mBuffers[0].mDataByteSize / (sizeof(int16_t) * ch));
+        for (int i = 0; i < frames; i++) {
+            int16_t l = src[i * ch];
+            int16_t r = (ch >= 2) ? src[i * ch + 1] : l;
+            ard_mac_audio_push_frame(a, l, r, pts_us);
+        }
+    }
+
+    if (blockBuf) CFRelease(blockBuf);
 }
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
@@ -1121,91 +1119,92 @@ ArdMacAudio *ard_mac_audio_create(
     void *user_data
 ) {
     @autoreleasepool {
-        if (@available(macOS 13.0, *)) {
-            __block SCDisplay *targetDisplay = nil;
-            __block NSError *contentErr = nil;
-            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-
-            [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *content, NSError *error) {
-                if (error) {
-                    contentErr = error;
-                } else {
-                    for (SCDisplay *d in content.displays) {
-                        if (g_virtual_display_id != 0 && d.displayID == g_virtual_display_id) {
-                            targetDisplay = d;
-                            break;
-                        }
-                    }
-                    if (!targetDisplay && content.displays.count > 0) {
-                        targetDisplay = content.displays.firstObject;
-                    }
-                }
-                dispatch_semaphore_signal(sem);
-            }];
-            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC));
-
-            if (!targetDisplay) {
-                NSLog(@"[ard-mac] Audio capture could not access SCDisplay (err=%@)", contentErr);
-                return NULL;
-            }
-
-            ArdMacAudio *a = (ArdMacAudio *)calloc(1, sizeof(ArdMacAudio));
-            if (!a) return NULL;
-            a->callback = cb;
-            a->user_data = user_data;
-            atomic_store(&a->stopping, 0);
-
-            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:targetDisplay excludingWindows:@[]];
-            SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
-            /* Minimal video footprint; only audio output handler is attached */
-            cfg.width = 64;
-            cfg.height = 64;
-            cfg.minimumFrameInterval = CMTimeMake(1, 1);
-            cfg.capturesAudio = YES;
-            cfg.excludesCurrentProcessAudio = YES;
-            cfg.sampleRate = sample_rate > 0 ? sample_rate : 48000;
-            cfg.channelCount = channels > 0 ? channels : 2;
-
-            a->delegate = [[ArdScAudioDelegate alloc] init];
-            a->delegate.owner = a;
-            a->audio_queue = dispatch_queue_create("com.ard.mac.audio", DISPATCH_QUEUE_SERIAL);
-            a->sc_stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:a->delegate];
-
-            NSError *addErr = nil;
-            if (![a->sc_stream addStreamOutput:a->delegate
-                                          type:SCStreamOutputTypeAudio
-                            sampleHandlerQueue:a->audio_queue
-                                         error:&addErr]) {
-                NSLog(@"[ard-mac] addStreamOutput(Audio) failed: %@", addErr);
-                free(a);
-                return NULL;
-            }
-
-            __block NSError *startErr = nil;
-            dispatch_semaphore_t startSem = dispatch_semaphore_create(0);
-            [a->sc_stream startCaptureWithCompletionHandler:^(NSError *error) {
-                startErr = error;
-                dispatch_semaphore_signal(startSem);
-            }];
-            dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC));
-
-            if (startErr) {
-                NSLog(@"[ard-mac] Audio SCStream startCapture failed: %@", startErr);
-                free(a);
-                return NULL;
-            }
-
-            if (mute_host) {
-                ard_mac_set_host_audio_mute(1);
-                a->muted_host = 1;
-            }
-
-            NSLog(@"[ard-mac] ScreenCaptureKit system audio active (48kHz 2ch PCM16, mute_host=%d)", mute_host);
-            return a;
-        } else {
+        NSOperatingSystemVersion v13 = { 13, 0, 0 };
+        if (![[NSProcessInfo processInfo] isOperatingSystemAtLeastVersion:v13]) {
             NSLog(@"[ard-mac] ScreenCaptureKit audio requires macOS 13.0+; skipping audio stream.");
             return NULL;
         }
+
+        __block SCDisplay *targetDisplay = nil;
+        __block NSError *contentErr = nil;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+
+        [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *content, NSError *error) {
+            if (error) {
+                contentErr = error;
+            } else {
+                for (SCDisplay *d in content.displays) {
+                    if (g_virtual_display_id != 0 && d.displayID == g_virtual_display_id) {
+                        targetDisplay = d;
+                        break;
+                    }
+                }
+                if (!targetDisplay && content.displays.count > 0) {
+                    targetDisplay = content.displays.firstObject;
+                }
+            }
+            dispatch_semaphore_signal(sem);
+        }];
+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC));
+
+        if (!targetDisplay) {
+            NSLog(@"[ard-mac] Audio capture could not access SCDisplay (err=%@)", contentErr);
+            return NULL;
+        }
+
+        ArdMacAudio *a = (ArdMacAudio *)calloc(1, sizeof(ArdMacAudio));
+        if (!a) return NULL;
+        a->callback = cb;
+        a->user_data = user_data;
+        atomic_store(&a->stopping, 0);
+
+        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:targetDisplay excludingWindows:@[]];
+        SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+        /* Minimal video footprint; only audio output handler is attached */
+        cfg.width = 64;
+        cfg.height = 64;
+        cfg.minimumFrameInterval = CMTimeMake(1, 1);
+        cfg.capturesAudio = YES;
+        cfg.excludesCurrentProcessAudio = YES;
+        cfg.sampleRate = sample_rate > 0 ? sample_rate : 48000;
+        cfg.channelCount = channels > 0 ? channels : 2;
+
+        a->delegate = [[ArdScAudioDelegate alloc] init];
+        a->delegate.owner = a;
+        a->audio_queue = dispatch_queue_create("com.ard.mac.audio", DISPATCH_QUEUE_SERIAL);
+        a->sc_stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:a->delegate];
+
+        NSError *addErr = nil;
+        if (![a->sc_stream addStreamOutput:a->delegate
+                                      type:SCStreamOutputTypeAudio
+                        sampleHandlerQueue:a->audio_queue
+                                     error:&addErr]) {
+            NSLog(@"[ard-mac] addStreamOutput(Audio) failed: %@", addErr);
+            free(a);
+            return NULL;
+        }
+
+        __block NSError *startErr = nil;
+        dispatch_semaphore_t startSem = dispatch_semaphore_create(0);
+        [a->sc_stream startCaptureWithCompletionHandler:^(NSError *error) {
+            startErr = error;
+            dispatch_semaphore_signal(startSem);
+        }];
+        dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC));
+
+        if (startErr) {
+            NSLog(@"[ard-mac] Audio SCStream startCapture failed: %@", startErr);
+            free(a);
+            return NULL;
+        }
+
+        if (mute_host) {
+            ard_mac_set_host_audio_mute(1);
+            a->muted_host = 1;
+        }
+
+        NSLog(@"[ard-mac] ScreenCaptureKit system audio active (48kHz 2ch PCM16, mute_host=%d)", mute_host);
+        return a;
     }
 }
 
