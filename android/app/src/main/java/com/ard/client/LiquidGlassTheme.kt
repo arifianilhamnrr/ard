@@ -153,53 +153,53 @@ private val ArdTypography = Typography(
     headlineSmall = TextStyle(
         fontFamily = GeistFontFamily,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 24.sp,
-        lineHeight = 30.sp,
-        letterSpacing = (-0.5).sp,
+        fontSize = 18.sp,
+        lineHeight = 23.sp,
+        letterSpacing = (-0.4).sp,
     ),
     titleLarge = TextStyle(
         fontFamily = GeistFontFamily,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 20.sp,
-        lineHeight = 26.sp,
+        fontSize = 15.sp,
+        lineHeight = 20.sp,
         letterSpacing = (-0.2).sp,
     ),
     titleMedium = TextStyle(
         fontFamily = GeistFontFamily,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 16.sp,
-        lineHeight = 22.sp,
+        fontSize = 13.5.sp,
+        lineHeight = 18.sp,
         letterSpacing = (-0.1).sp,
     ),
     bodyMedium = TextStyle(
         fontFamily = GeistFontFamily,
         fontWeight = FontWeight.Normal,
-        fontSize = 15.sp,
-        lineHeight = 21.sp,
+        fontSize = 12.5.sp,
+        lineHeight = 17.sp,
     ),
     bodySmall = TextStyle(
         fontFamily = GeistFontFamily,
         fontWeight = FontWeight.Normal,
-        fontSize = 13.sp,
-        lineHeight = 18.sp,
+        fontSize = 11.sp,
+        lineHeight = 15.sp,
     ),
     labelLarge = TextStyle(
         fontFamily = GeistFontFamily,
         fontWeight = FontWeight.Medium,
-        fontSize = 13.sp,
-        lineHeight = 18.sp,
+        fontSize = 11.5.sp,
+        lineHeight = 15.sp,
     ),
     labelMedium = TextStyle(
         fontFamily = GeistFontFamily,
         fontWeight = FontWeight.Medium,
-        fontSize = 12.sp,
-        lineHeight = 16.sp,
+        fontSize = 10.5.sp,
+        lineHeight = 14.sp,
     ),
     labelSmall = TextStyle(
         fontFamily = GeistFontFamily,
         fontWeight = FontWeight.Medium,
-        fontSize = 11.sp,
-        lineHeight = 14.sp,
+        fontSize = 9.5.sp,
+        lineHeight = 12.sp,
     ),
 )
 
@@ -297,14 +297,18 @@ fun LiquidBackdropContainer(
 @Composable
 fun LiquidGlassSurface(
     modifier: Modifier = Modifier,
-    cornerRadius: Dp = 28.dp,
+    cornerRadius: Dp = 22.dp,
     shape: Shape = RoundedCornerShape(cornerRadius),
     material: GlassMaterialMode = GlassMaterialMode.REGULAR,
     elevated: Boolean = false,
     accentTinted: Boolean = false,
     interactive: Boolean = false,
     interactionSource: MutableInteractionSource? = null,
-    blurAmount: Float = if (elevated) 0.18f else 0.0625f,
+    blurAmount: Float = when {
+        material == GlassMaterialMode.FROSTED -> 0.42f
+        elevated -> 0.18f
+        else -> 0.0625f
+    },
     content: @Composable BoxScope.() -> Unit,
 ) {
     val glass = LocalLiquidGlass.current
@@ -312,6 +316,23 @@ fun LiquidGlassSurface(
 
     if (useRealLens) {
         val mediumTint = if (accentTinted) glass.accentGlassTint else Color.Transparent
+        val frostedVeil = if (material == GlassMaterialMode.FROSTED) {
+            Modifier.background(
+                Brush.verticalGradient(
+                    colors = listOf(
+                        Color(0x5218202E),
+                        Color(0x40121824),
+                    )
+                )
+            ).background(
+                Brush.verticalGradient(
+                    0.0f to Color(0x26FFFFFF),
+                    0.28f to Color.Transparent,
+                )
+            )
+        } else {
+            Modifier
+        }
 
         // Never apply Modifier.shadow() behind an AGSL RenderNode lens (DESIGN.md §5.3)
         Box(
@@ -324,32 +345,47 @@ fun LiquidGlassSurface(
                     interactive = interactive,
                     interactionSource = interactionSource,
                 )
-                .clip(shape),
+                .clip(shape)
+                .then(frostedVeil),
             content = content,
         )
     } else {
-        // Tier B Frosted fallback (StreamActivity over SurfaceView or API 29-32)
-        val fillColor = when {
-            accentTinted -> glass.accent.copy(alpha = 0.72f)
-            material == GlassMaterialMode.CLEAR -> Color(0x6E101116)
-            elevated -> Color(0xD81B1C22)
-            else -> Color(0xB816171C)
+        // Layered Frosted Liquid Glass (for StreamActivity FPS bar & HUD over video SurfaceView, or API 29-32)
+        val fillBrush = when {
+            accentTinted -> Brush.verticalGradient(
+                listOf(glass.accent.copy(alpha = 0.78f), glass.accent.copy(alpha = 0.64f))
+            )
+            material == GlassMaterialMode.FROSTED || elevated -> Brush.verticalGradient(
+                listOf(Color(0xB8202838), Color(0x9E141924))
+            )
+            material == GlassMaterialMode.CLEAR -> Brush.verticalGradient(
+                listOf(Color(0x88242D3E), Color(0x6E161C28))
+            )
+            else -> Brush.verticalGradient(
+                listOf(Color(0xA61E2635), Color(0x8E141923))
+            )
         }
-        val spec = if (material == GlassMaterialMode.CLEAR) 0.78f else 0.68f
+        val topSheen = Brush.verticalGradient(
+            0.00f to Color(0x36FFFFFF),
+            0.35f to Color(0x0BFFFFFF),
+            1.00f to Color.Transparent,
+        )
+        val spec = if (material == GlassMaterialMode.CLEAR || material == GlassMaterialMode.FROSTED) 0.86f else 0.72f
         Box(
             modifier = modifier
                 .clip(shape)
-                .background(fillColor)
+                .background(fillBrush)
+                .background(topSheen)
                 .drawWithContent {
                     drawContent()
                     val r = minOf(cornerRadius.toPx(), minOf(size.width, size.height) * 0.5f)
                     val rimBrush = Brush.sweepGradient(
                         0.00f to Color.White.copy(alpha = spec),
-                        0.16f to Color.White.copy(alpha = spec * 0.12f),
-                        0.34f to Color.White.copy(alpha = spec * 0.12f),
-                        0.50f to Color.White.copy(alpha = spec),
-                        0.66f to Color.White.copy(alpha = spec * 0.12f),
-                        0.84f to Color.White.copy(alpha = spec * 0.12f),
+                        0.16f to Color.White.copy(alpha = spec * 0.16f),
+                        0.34f to Color.White.copy(alpha = spec * 0.16f),
+                        0.50f to Color.White.copy(alpha = spec * 0.92f),
+                        0.66f to Color.White.copy(alpha = spec * 0.16f),
+                        0.84f to Color.White.copy(alpha = spec * 0.16f),
                         1.00f to Color.White.copy(alpha = spec),
                     )
                     drawRoundRect(
@@ -357,7 +393,15 @@ fun LiquidGlassSurface(
                         topLeft = Offset(0.75f, 0.75f),
                         size = Size(size.width - 1.5f, size.height - 1.5f),
                         cornerRadius = CornerRadius(r, r),
-                        style = Stroke(width = 1.5f),
+                        style = Stroke(width = 1.4f),
+                    )
+                    // Inner frosted light scatter rim
+                    drawRoundRect(
+                        color = Color.White.copy(alpha = 0.10f),
+                        topLeft = Offset(2.0f, 2.0f),
+                        size = Size((size.width - 4f).coerceAtLeast(0f), (size.height - 4f).coerceAtLeast(0f)),
+                        cornerRadius = CornerRadius((r - 1.5f).coerceAtLeast(0f), (r - 1.5f).coerceAtLeast(0f)),
+                        style = Stroke(width = 1.0f),
                     )
                 },
             content = content,

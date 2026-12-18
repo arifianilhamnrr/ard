@@ -495,31 +495,32 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
     @Composable
     private fun StreamHudOverlay() {
         val glass = LocalLiquidGlass.current
-        Box(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-            // Connecting / Error centered Liquid Glass card
+        Box(modifier = Modifier.fillMaxSize().padding(12.dp)) {
+            // Connecting / Error centered Frosted Liquid Glass card
             if (!isConnected) {
                 LiquidGlassSurface(
                     modifier = Modifier.align(Alignment.Center),
-                    cornerRadius = 28.dp,
+                    cornerRadius = 22.dp,
+                    material = GlassMaterialMode.FROSTED,
                     elevated = true,
                 ) {
                     Column(
-                        modifier = Modifier.padding(horizontal = 30.dp, vertical = 24.dp),
+                        modifier = Modifier.padding(horizontal = 24.dp, vertical = 18.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         if (errorBanner == null) {
                             CircularProgressIndicator(
-                                modifier = Modifier.size(30.dp),
+                                modifier = Modifier.size(24.dp),
                                 color = glass.accent,
-                                strokeWidth = 2.5.dp,
+                                strokeWidth = 2.dp,
                             )
                         } else {
                             Icon(
                                 ArdIcons.WifiOff,
                                 contentDescription = null,
                                 tint = glass.statusDanger,
-                                modifier = Modifier.size(30.dp),
+                                modifier = Modifier.size(24.dp),
                             )
                         }
                         Text(
@@ -527,54 +528,62 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
                             color = glass.textPrimary,
                             style = MaterialTheme.typography.titleMedium,
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             if (errorBanner != null) {
-                                Button(
-                                    onClick = { startStreaming(activeProfile) },
-                                    shape = RoundedCornerShape(999.dp),
-                                    modifier = Modifier.heightIn(min = 44.dp),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = glass.accent,
-                                        contentColor = glass.onAccent,
-                                    ),
+                                LiquidInnerSurface(
+                                    cornerRadius = 999.dp,
+                                    accentSelected = true,
+                                    modifier = Modifier
+                                        .height(34.dp)
+                                        .clickable { startStreaming(activeProfile) },
                                 ) {
-                                    Text("Retry", style = MaterialTheme.typography.labelLarge)
+                                    Box(
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text("Retry", color = glass.onAccent, style = MaterialTheme.typography.labelLarge)
+                                    }
                                 }
                             }
-                            OutlinedButton(
-                                onClick = { finish() },
-                                shape = RoundedCornerShape(999.dp),
-                                modifier = Modifier.heightIn(min = 44.dp),
-                                border = androidx.compose.foundation.BorderStroke(1.dp, glass.divider),
+                            LiquidInnerSurface(
+                                cornerRadius = 999.dp,
+                                modifier = Modifier
+                                    .height(34.dp)
+                                    .clickable { finish() },
                             ) {
-                                Text("Back", color = glass.textSecondary)
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text("Back", color = glass.textSecondary, style = MaterialTheme.typography.labelLarge)
+                                }
                             }
                         }
                     }
                 }
             }
 
-            // Top-right frosted Liquid Glass telemetry capsule + expandable control sheet
+            // Top-right sleek Frosted Liquid Glass FPS capsule + expandable control sheet
             Column(
                 modifier = Modifier.align(Alignment.TopEnd),
                 horizontalAlignment = Alignment.End,
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 LiquidGlassSurface(
                     cornerRadius = 999.dp,
-                    material = GlassMaterialMode.CLEAR,
+                    material = GlassMaterialMode.FROSTED,
                     modifier = Modifier
-                        .heightIn(min = 40.dp)
+                        .height(30.dp)
                         .clickable { hudExpanded = !hudExpanded },
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(7.dp)
+                                .size(6.dp)
                                 .clip(RoundedCornerShape(99.dp))
                                 .background(if (isConnected) glass.statusOnline else glass.statusWarm)
                         )
@@ -588,19 +597,19 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
                             Text(
                                 text = "${stats.fps} fps",
                                 color = glass.textPrimary,
-                                fontSize = 12.sp,
+                                fontSize = 10.5.sp,
                                 fontFamily = GeistMonoFontFamily,
                             )
                             if (displayTemp > 1f) {
                                 Text(
                                     text = "·",
                                     color = glass.textMuted,
-                                    fontSize = 12.sp,
+                                    fontSize = 10.5.sp,
                                 )
                                 Text(
                                     text = "${displayTemp.toInt()}°C",
                                     color = tempColor,
-                                    fontSize = 12.sp,
+                                    fontSize = 10.5.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     fontFamily = GeistMonoFontFamily,
                                 )
@@ -608,14 +617,14 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
                             Text(
                                 text = "· ${stats.rttMs} ms",
                                 color = glass.textSecondary,
-                                fontSize = 12.sp,
+                                fontSize = 10.5.sp,
                                 fontFamily = GeistMonoFontFamily,
                             )
                         } else {
                             Text(
                                 text = "ARD",
                                 color = glass.textPrimary,
-                                fontSize = 12.sp,
+                                fontSize = 10.5.sp,
                                 fontFamily = GeistMonoFontFamily,
                             )
                         }
@@ -623,20 +632,20 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
                             imageVector = if (hudExpanded) ArdIcons.ExpandLess else ArdIcons.Tune,
                             contentDescription = "Controls",
                             tint = glass.textSecondary,
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(13.dp),
                         )
                     }
                 }
 
                 AnimatedVisibility(visible = hudExpanded) {
                     LiquidGlassSurface(
-                        cornerRadius = 24.dp,
-                        material = GlassMaterialMode.CLEAR,
+                        cornerRadius = 20.dp,
+                        material = GlassMaterialMode.FROSTED,
                         elevated = true,
                     ) {
                         Column(
-                            modifier = Modifier.padding(16.dp).widthIn(min = 290.dp, max = 380.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.padding(12.dp).widthIn(min = 248.dp, max = 300.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             val mbps = stats.bitrateKbps / 1000f
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -741,8 +750,8 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
                                     DropdownMenu(
                                         expanded = profileMenuOpen,
                                         onDismissRequest = { profileMenuOpen = false },
-                                        shape = RoundedCornerShape(16.dp),
-                                        containerColor = MaterialTheme.colorScheme.surface,
+                                        shape = RoundedCornerShape(14.dp),
+                                        containerColor = Color(0xEB1B2130),
                                     ) {
                                         allProfiles.forEach { p ->
                                             DropdownMenuItem(
@@ -812,17 +821,17 @@ private fun HudChip(
     }
     Row(
         modifier = modifier
-            .heightIn(min = 44.dp)
-            .clip(RoundedCornerShape(14.dp))
+            .height(34.dp)
+            .clip(RoundedCornerShape(11.dp))
             .background(bg)
-            .border(1.dp, fg.copy(alpha = 0.28f), RoundedCornerShape(14.dp))
+            .border(0.8.dp, fg.copy(alpha = 0.28f), RoundedCornerShape(11.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .padding(horizontal = 9.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {
-        Icon(icon, contentDescription = label, tint = fg, modifier = Modifier.size(16.dp))
-        Spacer(Modifier.width(6.dp))
+        Icon(icon, contentDescription = label, tint = fg, modifier = Modifier.size(14.dp))
+        Spacer(Modifier.width(5.dp))
         Text(label, color = fg, style = MaterialTheme.typography.labelMedium, maxLines = 1)
     }
 }

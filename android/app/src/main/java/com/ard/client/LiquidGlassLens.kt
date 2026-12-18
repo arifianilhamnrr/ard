@@ -51,7 +51,7 @@ enum class GlassMaterialMode(
     val baseTint: Color,
     val specBoost: Float,
 ) {
-    /** Regular: crisp optical blur (~6px dark / 14px light) + per-pixel luminance adaptive tint. */
+    /** Regular: crisp optical blur + per-pixel luminance adaptive tint. */
     REGULAR(
         blurScale = 1.0f,
         dimAmount = 0.0f,
@@ -60,13 +60,22 @@ enum class GlassMaterialMode(
         specBoost = 1.0f,
     ),
 
+    /** Frosted: heavier milky frost blur for dialogs, editors, and floating controls. */
+    FROSTED(
+        blurScale = 2.4f,
+        dimAmount = 0.08f,
+        adaptiveTint = false,
+        baseTint = Color(0x22DCE8FF),
+        specBoost = 1.15f,
+    ),
+
     /** Clear: high-transparency lens for overlays over video / media. */
     CLEAR(
-        blurScale = 0.35f,
-        dimAmount = 0.16f,
+        blurScale = 0.45f,
+        dimAmount = 0.14f,
         adaptiveTint = false,
-        baseTint = Color(0x14FFFFFF),
-        specBoost = 1.2f,
+        baseTint = Color(0x1CFFFFFF),
+        specBoost = 1.25f,
     ),
 }
 
@@ -302,10 +311,10 @@ internal fun drawOrganicAmbientBackdrop(
     // 2. Luminous organic orbs (Signal Blue, Link Green, Amber, Deep Cobalt)
     data class Orb(val cx: Float, val cy: Float, val r: Float, val color: Int)
     val orbs = listOf(
-        Orb(w * 0.20f, h * 0.22f, longest * 0.44f, if (isDark) 0x854A8FE7.toInt() else 0x6E4A8FE7.toInt()),
-        Orb(w * 0.82f, h * 0.30f, longest * 0.38f, if (isDark) 0x6E3FB37F.toInt() else 0x5A3FB37F.toInt()),
-        Orb(w * 0.36f, h * 0.78f, longest * 0.42f, if (isDark) 0x5AE0A43A.toInt() else 0x45E0A43A.toInt()),
-        Orb(w * 0.76f, h * 0.82f, longest * 0.36f, if (isDark) 0x7A2E5A9E.toInt() else 0x5E8AB4F8.toInt()),
+        Orb(w * 0.20f, h * 0.22f, longest * 0.44f, if (isDark) 0x854A8FE7.toInt() else 0x6E4A8FE7),
+        Orb(w * 0.82f, h * 0.30f, longest * 0.38f, if (isDark) 0x6E3FB37F else 0x5A3FB37F),
+        Orb(w * 0.36f, h * 0.78f, longest * 0.42f, if (isDark) 0x5AE0A43A else 0x45E0A43A),
+        Orb(w * 0.76f, h * 0.82f, longest * 0.36f, if (isDark) 0x7A2E5A9E else 0x5E8AB4F8),
     )
 
     for (orb in orbs) {
@@ -440,7 +449,7 @@ fun Modifier.liquidGlassLens(
 
     // Exact QWEA0/Remote-TV blur formula: (overLight ? 12 : 4) + blurAmount * 32, scaled by material
     val blurPx = (((if (isOverLight) 12f else 4f) + blurAmount * 32f) * material.blurScale)
-        .coerceIn(0f, 40f)
+        .coerceIn(0f, 52f)
 
     this
         .then(scaleMod)
