@@ -327,3 +327,53 @@ pub extern "system" fn Java_com_ard_client_ArdCore_nativeKeyEvent(
         pressed: pressed != 0,
     });
 }
+
+#[no_mangle]
+pub extern "system" fn Java_com_ard_client_ArdCore_nativeCameraConfig(
+    _env: JNIEnv,
+    _class: JClass,
+    enabled: jboolean,
+    width: jint,
+    height: jint,
+    fps: jint,
+    rotation_deg: jint,
+) -> jboolean {
+    let ok = client::send_control_or_input(Message::CameraConfig(ard_proto::CameraConfigMsg {
+        enabled: enabled != 0,
+        width: width.max(0) as u32,
+        height: height.max(0) as u32,
+        fps: fps.max(0) as u32,
+        rotation_deg: (rotation_deg.rem_euclid(360)) as u16,
+    }));
+    u8::from(ok)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_ard_client_ArdCore_nativeCameraFrame(
+    env: JNIEnv,
+    _class: JClass,
+    seq: jint,
+    pts_us: jni::sys::jlong,
+    is_keyframe: jboolean,
+    width: jint,
+    height: jint,
+    data: jni::objects::JByteArray,
+) -> jboolean {
+    let Ok(bytes) = env.convert_byte_array(&data) else {
+        return 0;
+    };
+    let flags = if is_keyframe != 0 {
+        ard_proto::FRAME_FLAG_KEYFRAME
+    } else {
+        0
+    };
+    let ok = client::send_control_or_input(Message::CameraFrame {
+        seq: seq as u32,
+        pts_us: pts_us.max(0) as u64,
+        flags,
+        width: width.max(0) as u32,
+        height: height.max(0) as u32,
+        data: bytes,
+    });
+    u8::from(ok)
+}

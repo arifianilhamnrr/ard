@@ -26,7 +26,8 @@ use log::{debug, error, info, warn};
 use crate::auth::AuthManager;
 use crate::backend::{
     init_environment, spawn_input, BackendConfig, InputCommand, PlatformAudioStreamer,
-    PlatformInputHandle, PlatformSession, StreamParams, StreamSession, TrayController, TrayStatus,
+    PlatformCameraSink, PlatformInputHandle, PlatformSession, StreamParams, StreamSession,
+    TrayController, TrayStatus,
 };
 
 #[derive(Parser, Debug)]
@@ -623,6 +624,7 @@ fn handle_connection(
     let reader_thread = thread::Builder::new()
         .name("ard-reader".into())
         .spawn(move || {
+            let mut cam_sink: Option<PlatformCameraSink> = None;
             while !reader_stop.load(Ordering::Relaxed) {
                 match read_message(&mut reader) {
                     Ok(Message::PointerAbs { x, y }) => {
@@ -644,6 +646,36 @@ fn handle_connection(
                     Ok(Message::KeyEvent { keycode, pressed }) => {
                         reader_input.send(InputCommand::KeyEvent { keycode, pressed });
                         reader_input_act.store(true, Ordering::Relaxed);
+                    }
+                    Ok(Message::CameraConfig(cam_cfg)) => {
+                        drop(cam_sink.take());
+                        if cam_cfg.enabled {
+                            match PlatformCameraSink::start(
+                                cam_cfg.width,
+                                cam_cfg.height,
+                                cam_cfg.fps,
+                                cam_cfg.rotation_deg,
+                            ) {
+                                Ok(sink) => {
+                                    cam_sink = Some(sink);
+                                }
+                                Err(e) => {
+                                    warn!("Virtual webcam start warning: {e}");
+                                }
+                            }
+                        } else {
+                            info!("Tablet webcam stopped by client");
+                        }
+                    }
+                    Ok(Message::CameraFrame {
+                        pts_us,
+                        flags,
+                        data,
+                        ..
+                    }) => {
+                        if let Some(ref mut sink) = cam_sink {
+                            sink.submit_h264(&data, pts_us, (flags & FRAME_FLAG_KEYFRAME) != 0);
+                        }
                     }
                     Ok(Message::Ping(ts)) => {
                         if send_msg(&reader_writer, &Message::Pong(ts)).is_err() {

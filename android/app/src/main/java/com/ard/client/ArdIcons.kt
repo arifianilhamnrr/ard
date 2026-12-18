@@ -299,4 +299,28 @@ object ArdIcons {
             curveTo(7f, 11.21f, 7.2f, 10.47f, 7.53f, 9.8f); close()
         }
     }
+
+    val Videocam: ImageVector by lazy {
+        vec("Videocam") {
+            moveTo(17f, 10.5f); verticalLineTo(7f)
+            curveTo(17f, 6.45f, 16.55f, 6f, 16f, 6f); horizontalLineTo(4f)
+            curveTo(3.45f, 6f, 3f, 6.45f, 3f, 7f); verticalLineTo(17f)
+            curveTo(3f, 17.55f, 3.45f, 18f, 4f, 18f); horizontalLineTo(16f)
+            curveTo(16.55f, 18f, 17f, 17.55f, 17f, 17f); verticalLineTo(13.5f)
+            lineTo(21f, 17.5f); verticalLineTo(6.5f); lineTo(17f, 10.5f); close()
+        }
+    }
+
+    val VideocamOff: ImageVector by lazy {
+        vec("VideocamOff") {
+            moveTo(21f, 6.5f); lineTo(17f, 10.5f); verticalLineTo(7f)
+            curveTo(17f, 6.45f, 16.55f, 6f, 16f, 6f); horizontalLineTo(9.82f)
+            lineTo(21f, 17.18f); verticalLineTo(6.5f); close()
+            moveTo(3.27f, 2f); lineTo(2f, 3.27f); lineTo(4.73f, 6f); horizontalLineTo(4f)
+            curveTo(3.45f, 6f, 3f, 6.45f, 3f, 7f); verticalLineTo(17f)
+            curveTo(3f, 17.55f, 3.45f, 18f, 4f, 18f); horizontalLineTo(16f)
+            curveTo(16.21f, 18f, 16.39f, 17.92f, 16.54f, 17.82f)
+            lineTo(19.73f, 21f); lineTo(21f, 19.73f); lineTo(3.27f, 2f); close()
+        }
+    }
 }

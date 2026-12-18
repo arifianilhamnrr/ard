@@ -230,6 +230,62 @@ impl Drop for MacAudioStreamer {
     }
 }
 
+/* ===================== NATIVE CMIOEXTENSION CAMERA SINK ===================== */
+
+#[repr(C)]
+struct ArdMacCameraRaw {
+    _private: [u8; 0],
+}
+
+pub struct MacCameraSink {
+    raw: *mut ArdMacCameraRaw,
+}
+
+unsafe impl Send for MacCameraSink {}
+
+impl MacCameraSink {
+    pub fn start(width: u32, height: u32, fps: u32, rotation_deg: u16) -> Result<Self, String> {
+        let raw = unsafe {
+            ard_mac_camera_create(
+                width as c_int,
+                height as c_int,
+                fps as c_int,
+                rotation_deg as c_int,
+            )
+        };
+        if raw.is_null() {
+            return Err(
+                "ARD Tablet Camera CMIOExtension not active yet. Click Menu Bar -> 'Install / Enable Virtual Camera…' or run enable-macos-camera.sh."
+                    .into(),
+            );
+        }
+        info!(
+            "macOS native virtual camera active ('ARD Tablet Camera', {}x{}@{}fps)",
+            width, height, fps
+        );
+        Ok(Self { raw })
+    }
+
+    pub fn submit_h264(&mut self, data: &[u8], pts_us: u64, _is_keyframe: bool) {
+        if self.raw.is_null() || data.is_empty() {
+            return;
+        }
+        unsafe {
+            ard_mac_camera_push_h264(self.raw, data.as_ptr(), data.len() as c_int, pts_us);
+        }
+    }
+}
+
+impl Drop for MacCameraSink {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { ard_mac_camera_destroy(self.raw) };
+            self.raw = std::ptr::null_mut();
+            info!("macOS native virtual camera stopped");
+        }
+    }
+}
+
 /* ===================== VIDEO + VIRTUAL DISPLAY + INPUT ===================== */
 
 #[repr(C)]
@@ -283,6 +339,20 @@ extern "C" {
         user_data: *mut c_void,
     ) -> *mut ArdMacAudioRaw;
     fn ard_mac_audio_destroy(audio: *mut ArdMacAudioRaw);
+
+    fn ard_mac_camera_create(
+        width: c_int,
+        height: c_int,
+        fps: c_int,
+        rot_deg: c_int,
+    ) -> *mut ArdMacCameraRaw;
+    fn ard_mac_camera_push_h264(
+        cam: *mut ArdMacCameraRaw,
+        data: *const u8,
+        len: c_int,
+        pts_us: u64,
+    ) -> c_int;
+    fn ard_mac_camera_destroy(cam: *mut ArdMacCameraRaw);
 
     fn ard_mac_tray_init_and_run(
         initial_status: *const c_char,

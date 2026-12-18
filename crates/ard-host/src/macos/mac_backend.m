@@ -2,11 +2,15 @@
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
+#import <CoreMediaIO/CMIOHardware.h>
+#import <CoreMediaIO/CMIOHardwareDevice.h>
+#import <CoreMediaIO/CMIOHardwareStream.h>
 #import <CoreVideo/CoreVideo.h>
 #import <CoreAudio/CoreAudio.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <SystemExtensions/SystemExtensions.h>
 #import <ApplicationServices/ApplicationServices.h>
 
 #include <stdint.h>
@@ -1314,6 +1318,12 @@ static ArdMacTrayDelegate *g_tray_delegate = nil;
     permItem.target = self;
     [menu addItem:permItem];
 
+    NSMenuItem *camExtItem = [[NSMenuItem alloc] initWithTitle:@"Install / Enable Virtual Camera…"
+                                                        action:@selector(installCameraExtAction:)
+                                                 keyEquivalent:@""];
+    camExtItem.target = self;
+    [menu addItem:camExtItem];
+
     [menu addItem:[NSMenuItem separatorItem]];
 
     NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"Quit ARD Host"
@@ -1377,6 +1387,11 @@ static ArdMacTrayDelegate *g_tray_delegate = nil;
     }
 }
 
+- (void)installCameraExtAction:(id)sender {
+    extern void ard_mac_activate_camera_extension(void);
+    ard_mac_activate_camera_extension();
+}
+
 - (void)quitAction:(id)sender {
     ard_mac_restore_audio_mute();
     ard_mac_destroy_virtual_display();
@@ -1431,4 +1446,397 @@ void ard_mac_tray_update(
             }
         });
     }
+}
+
+
+/* ===================== NATIVE MACOS VIRTUAL CAMERA (CMIOExtension Sink Feeder) ===================== */
+
+static NSString *const kArdCamDeviceUID = @"41524400-CA3E-4A01-8001-000000000001";
+
+@interface ArdCamExtActivator : NSObject <OSSystemExtensionRequestDelegate>
+@end
+
+static ArdCamExtActivator *g_cam_ext_activator = nil;
+
+@implementation ArdCamExtActivator
+
+- (OSSystemExtensionReplacementAction)request:(OSSystemExtensionRequest *)request
+                  actionForReplacingExtension:(OSSystemExtensionProperties *)existing
+                                withExtension:(OSSystemExtensionProperties *)ext {
+    return OSSystemExtensionReplacementActionReplace;
+}
+
+- (void)requestNeedsUserApproval:(OSSystemExtensionRequest *)request {
+    NSLog(@"[ard-mac] Camera Extension requires user approval in System Settings -> Privacy & Security.");
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security"];
+        if (url) [[NSWorkspace sharedWorkspace] openURL:url];
+    });
+}
+
+- (void)request:(OSSystemExtensionRequest *)request didFinishWithResult:(OSSystemExtensionRequestResult)result {
+    NSLog(@"[ard-mac] ARD Virtual Camera Extension activated cleanly (result=%ld).", (long)result);
+}
+
+- (void)request:(OSSystemExtensionRequest *)request didFailWithError:(NSError *)error {
+    NSLog(@"[ard-mac] Camera Extension activation failed: %@", error);
+    NSLog(@"[ard-mac] Tip (Hackintosh/SIP-off): run '/Applications/ARD Host.app/Contents/Resources/enable-macos-camera.sh' once in Terminal.");
+}
+
+@end
+
+void ard_mac_activate_camera_extension(void) {
+    @autoreleasepool {
+        if (!g_cam_ext_activator) {
+            g_cam_ext_activator = [[ArdCamExtActivator alloc] init];
+        }
+        OSSystemExtensionRequest *req =
+            [OSSystemExtensionRequest activationRequestForExtension:@"com.ard.host.camera"
+                                                              queue:dispatch_get_main_queue()];
+        req.delegate = g_cam_ext_activator;
+        [[OSSystemExtensionManager sharedManager] submitRequest:req];
+        NSLog(@"[ard-mac] Submitted activation request for com.ard.host.camera.systemextension");
+    }
+}
+
+typedef struct ArdMacCameraSink {
+    CMIODeviceID device_id;
+    CMIOStreamID sink_stream_id;
+    CMSimpleQueueRef sink_queue;
+    int stream_started;
+
+    CMVideoFormatDescriptionRef h264_fmt;
+    VTDecompressionSessionRef vt_dec;
+    uint8_t *sps_buf;
+    size_t sps_len;
+    uint8_t *pps_buf;
+    size_t pps_len;
+    _Atomic int stopping;
+} ArdMacCameraSink;
+
+static void ard_cmio_queue_altered_cb(CMIOStreamID streamID, void *token, void *refCon) {
+    (void)streamID;
+    (void)token;
+    (void)refCon;
+}
+
+static void ard_vt_dec_output_cb(
+    void *decompressionOutputRefCon,
+    void *sourceFrameRefCon,
+    OSStatus status,
+    VTDecodeInfoFlags infoFlags,
+    CVImageBufferRef imageBuffer,
+    CMTime presentationTimeStamp,
+    CMTime presentationDuration
+) {
+    (void)sourceFrameRefCon;
+    (void)infoFlags;
+    ArdMacCameraSink *cam = (ArdMacCameraSink *)decompressionOutputRefCon;
+    if (!cam || atomic_load(&cam->stopping) || status != noErr || !imageBuffer || !cam->sink_queue) {
+        return;
+    }
+    if (CMSimpleQueueGetCount(cam->sink_queue) >= CMSimpleQueueGetCapacity(cam->sink_queue)) {
+        return; /* Sink queue full: drop frame instead of blocking decoder */
+    }
+
+    CMVideoFormatDescriptionRef fmt = NULL;
+    if (CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, imageBuffer, &fmt) != noErr || !fmt) {
+        return;
+    }
+
+    CMSampleTimingInfo timing;
+    memset(&timing, 0, sizeof(timing));
+    timing.duration = CMTIME_IS_VALID(presentationDuration) ? presentationDuration : CMTimeMake(1, 30);
+    timing.presentationTimeStamp = CMClockGetTime(CMClockGetHostTimeClock());
+    timing.decodeTimeStamp = kCMTimeInvalid;
+
+    CMSampleBufferRef sb = NULL;
+    if (CMSampleBufferCreateForImageBuffer(kCFAllocatorDefault, imageBuffer, true, NULL, NULL, fmt, &timing, &sb) == noErr && sb) {
+        OSStatus enq = CMSimpleQueueEnqueue(cam->sink_queue, sb);
+        if (enq != noErr) {
+            CFRelease(sb);
+        }
+        /* Ownership of sb transfers to CMIO queue on successful enqueue */
+    }
+    CFRelease(fmt);
+}
+
+static int ard_find_cmio_sink_stream(CMIODeviceID *outDev, CMIOStreamID *outStream) {
+    CMIOObjectPropertyAddress devListAddr = {
+        kCMIOHardwarePropertyDevices,
+        kCMIOObjectPropertyScopeGlobal,
+        kCMIOObjectPropertyElementMain
+    };
+    UInt32 dataSize = 0;
+    if (CMIOObjectGetPropertyDataSize(kCMIOObjectSystemObject, &devListAddr, 0, NULL, &dataSize) != noErr ||
+        dataSize < sizeof(CMIODeviceID)) {
+        return 0;
+    }
+
+    UInt32 count = dataSize / sizeof(CMIODeviceID);
+    CMIODeviceID *devices = (CMIODeviceID *)calloc(count, sizeof(CMIODeviceID));
+    if (!devices) return 0;
+
+    UInt32 used = 0;
+    int found = 0;
+    if (CMIOObjectGetPropertyData(kCMIOObjectSystemObject, &devListAddr, 0, NULL, dataSize, &used, devices) == noErr) {
+        for (UInt32 i = 0; i < count && !found; i++) {
+            CMIOObjectPropertyAddress uidAddr = {
+                kCMIODevicePropertyDeviceUID,
+                kCMIOObjectPropertyScopeGlobal,
+                kCMIOObjectPropertyElementMain
+            };
+            CFStringRef uidRef = NULL;
+            UInt32 uidSize = sizeof(uidRef);
+            UInt32 uidUsed = 0;
+            if (CMIOObjectGetPropertyData(devices[i], &uidAddr, 0, NULL, uidSize, &uidUsed, &uidRef) == noErr && uidRef) {
+                BOOL match = [(__bridge NSString *)uidRef isEqualToString:kArdCamDeviceUID];
+                CFRelease(uidRef);
+                if (!match) continue;
+
+                CMIOObjectPropertyAddress streamsAddr = {
+                    kCMIODevicePropertyStreams,
+                    kCMIOObjectPropertyScopeGlobal,
+                    kCMIOObjectPropertyElementMain
+                };
+                UInt32 stSize = 0;
+                if (CMIOObjectGetPropertyDataSize(devices[i], &streamsAddr, 0, NULL, &stSize) == noErr &&
+                    stSize >= sizeof(CMIOStreamID)) {
+                    UInt32 sCount = stSize / sizeof(CMIOStreamID);
+                    CMIOStreamID *streams = (CMIOStreamID *)calloc(sCount, sizeof(CMIOStreamID));
+                    UInt32 stUsed = 0;
+                    if (streams && CMIOObjectGetPropertyData(devices[i], &streamsAddr, 0, NULL, stSize, &stUsed, streams) == noErr) {
+                        for (UInt32 s = 0; s < sCount; s++) {
+                            CMIOObjectPropertyAddress dirAddr = {
+                                kCMIOStreamPropertyDirection,
+                                kCMIOObjectPropertyScopeGlobal,
+                                kCMIOObjectPropertyElementMain
+                            };
+                            UInt32 dir = 1;
+                            UInt32 dirUsed = 0;
+                            if (CMIOObjectGetPropertyData(streams[s], &dirAddr, 0, NULL, sizeof(dir), &dirUsed, &dir) == noErr && dir == 0) {
+                                *outDev = devices[i];
+                                *outStream = streams[s];
+                                found = 1;
+                                break;
+                            }
+                        }
+                    }
+                    free(streams);
+                }
+            }
+        }
+    }
+    free(devices);
+    return found;
+}
+
+ArdMacCameraSink *ard_mac_camera_create(int width, int height, int fps, int rot_deg) {
+    (void)width;
+    (void)height;
+    (void)fps;
+    (void)rot_deg;
+    @autoreleasepool {
+        CMIODeviceID dev = 0;
+        CMIOStreamID sinkStream = 0;
+        if (!ard_find_cmio_sink_stream(&dev, &sinkStream)) {
+            NSLog(@"[ard-mac] ARD Tablet Camera CMIOExtension not found yet. Enable it from Menu Bar -> 'Install / Enable Virtual Camera…' (or run enable-macos-camera.sh).");
+            return NULL;
+        }
+
+        CMSimpleQueueRef queue = NULL;
+        OSStatus qst = CMIOStreamCopyBufferQueue(sinkStream, ard_cmio_queue_altered_cb, NULL, &queue);
+        if (qst != noErr || !queue) {
+            NSLog(@"[ard-mac] CMIOStreamCopyBufferQueue failed: %d", (int)qst);
+            return NULL;
+        }
+
+        OSStatus sst = CMIODeviceStartStream(dev, sinkStream);
+        if (sst != noErr) {
+            NSLog(@"[ard-mac] CMIODeviceStartStream(sink) failed: %d", (int)sst);
+            CFRelease(queue);
+            return NULL;
+        }
+
+        ArdMacCameraSink *cam = (ArdMacCameraSink *)calloc(1, sizeof(ArdMacCameraSink));
+        if (!cam) {
+            CMIODeviceStopStream(dev, sinkStream);
+            CFRelease(queue);
+            return NULL;
+        }
+        cam->device_id = dev;
+        cam->sink_stream_id = sinkStream;
+        cam->sink_queue = queue;
+        cam->stream_started = 1;
+        atomic_store(&cam->stopping, 0);
+        NSLog(@"[ard-mac] Connected to native CMIOExtension 'ARD Tablet Camera' sink stream (dev=%u stream=%u)",
+              (unsigned)dev, (unsigned)sinkStream);
+        return cam;
+    }
+}
+
+static int ard_mac_cam_ensure_decoder(ArdMacCameraSink *cam) {
+    if (cam->vt_dec) return 1;
+    if (!cam->sps_buf || cam->sps_len == 0 || !cam->pps_buf || cam->pps_len == 0) return 0;
+
+    const uint8_t *psPtrs[2] = { cam->sps_buf, cam->pps_buf };
+    size_t psLens[2] = { cam->sps_len, cam->pps_len };
+    CMVideoFormatDescriptionRef fmt = NULL;
+    OSStatus st = CMVideoFormatDescriptionCreateFromH264ParameterSets(
+        kCFAllocatorDefault, 2, psPtrs, psLens, 4, &fmt);
+    if (st != noErr || !fmt) return 0;
+
+    NSDictionary *dstAttrs = @{
+        (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+        (NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+    };
+    VTDecompressionOutputCallbackRecord cbRec = { ard_vt_dec_output_cb, cam };
+    VTDecompressionSessionRef dec = NULL;
+    st = VTDecompressionSessionCreate(
+        kCFAllocatorDefault,
+        fmt,
+        NULL,
+        (__bridge CFDictionaryRef)dstAttrs,
+        &cbRec,
+        &dec
+    );
+    if (st != noErr || !dec) {
+        CFRelease(fmt);
+        return 0;
+    }
+    VTSessionSetProperty(dec, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+    cam->h264_fmt = fmt;
+    cam->vt_dec = dec;
+    return 1;
+}
+
+int ard_mac_camera_push_h264(ArdMacCameraSink *cam, const uint8_t *data, int len, uint64_t pts_us) {
+    if (!cam || atomic_load(&cam->stopping) || !data || len <= 4) return -1;
+
+    @autoreleasepool {
+        NSMutableData *avcc = [[NSMutableData alloc] initWithCapacity:(NSUInteger)len + 32];
+        int i = 0;
+        while (i < len) {
+            /* Find Annex-B start code (00 00 01 or 00 00 00 01) */
+            int sc_len = 0;
+            while (i + 3 <= len) {
+                if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
+                    sc_len = 3;
+                    break;
+                }
+                if (i + 4 <= len && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1) {
+                    sc_len = 4;
+                    break;
+                }
+                i++;
+            }
+            if (sc_len == 0) break;
+            int nalu_start = i + sc_len;
+            int j = nalu_start;
+            while (j + 3 <= len) {
+                if (data[j] == 0 && data[j + 1] == 0 &&
+                    (data[j + 2] == 1 || (j + 4 <= len && data[j + 2] == 0 && data[j + 3] == 1))) {
+                    break;
+                }
+                j++;
+            }
+            int nalu_end = (j + 3 <= len) ? j : len;
+            int nalu_len = nalu_end - nalu_start;
+            if (nalu_len > 0) {
+                uint8_t nalu_type = data[nalu_start] & 0x1F;
+                if (nalu_type == 7) {
+                    free(cam->sps_buf);
+                    cam->sps_buf = (uint8_t *)malloc((size_t)nalu_len);
+                    if (cam->sps_buf) {
+                        memcpy(cam->sps_buf, data + nalu_start, (size_t)nalu_len);
+                        cam->sps_len = (size_t)nalu_len;
+                    }
+                } else if (nalu_type == 8) {
+                    free(cam->pps_buf);
+                    cam->pps_buf = (uint8_t *)malloc((size_t)nalu_len);
+                    if (cam->pps_buf) {
+                        memcpy(cam->pps_buf, data + nalu_start, (size_t)nalu_len);
+                        cam->pps_len = (size_t)nalu_len;
+                    }
+                } else if (nalu_type == 1 || nalu_type == 5) {
+                    uint32_t be_len = CFSwapInt32HostToBig((uint32_t)nalu_len);
+                    [avcc appendBytes:&be_len length:4];
+                    [avcc appendBytes:(data + nalu_start) length:(NSUInteger)nalu_len];
+                }
+            }
+            i = nalu_end;
+        }
+
+        if (avcc.length == 0 || !ard_mac_cam_ensure_decoder(cam)) {
+            return 0;
+        }
+
+        CMBlockBufferRef block = NULL;
+        OSStatus st = CMBlockBufferCreateWithMemoryBlock(
+            kCFAllocatorDefault,
+            NULL,
+            avcc.length,
+            kCFAllocatorDefault,
+            NULL,
+            0,
+            avcc.length,
+            0,
+            &block
+        );
+        if (st != noErr || !block) return -1;
+        CMBlockBufferReplaceDataBytes(avcc.bytes, block, 0, avcc.length);
+
+        CMSampleTimingInfo timing;
+        memset(&timing, 0, sizeof(timing));
+        timing.duration = CMTimeMake(1, 30);
+        timing.presentationTimeStamp = CMTimeMake((int64_t)pts_us, 1000000);
+        timing.decodeTimeStamp = kCMTimeInvalid;
+
+        size_t sampleSize = avcc.length;
+        CMSampleBufferRef sb = NULL;
+        st = CMSampleBufferCreateReady(
+            kCFAllocatorDefault,
+            block,
+            cam->h264_fmt,
+            1,
+            1,
+            &timing,
+            1,
+            &sampleSize,
+            &sb
+        );
+        CFRelease(block);
+        if (st != noErr || !sb) return -1;
+
+        VTDecodeFrameFlags flags = kVTDecodeFrame_EnableAsynchronousDecompression;
+        VTDecompressionSessionDecodeFrame(cam->vt_dec, sb, flags, NULL, NULL);
+        CFRelease(sb);
+        return 1;
+    }
+}
+
+void ard_mac_camera_destroy(ArdMacCameraSink *cam) {
+    if (!cam) return;
+    atomic_store(&cam->stopping, 1);
+    if (cam->vt_dec) {
+        VTDecompressionSessionWaitForAsynchronousFrames(cam->vt_dec);
+        VTDecompressionSessionInvalidate(cam->vt_dec);
+        CFRelease(cam->vt_dec);
+        cam->vt_dec = NULL;
+    }
+    if (cam->h264_fmt) {
+        CFRelease(cam->h264_fmt);
+        cam->h264_fmt = NULL;
+    }
+    if (cam->stream_started) {
+        CMIODeviceStopStream(cam->device_id, cam->sink_stream_id);
+        cam->stream_started = 0;
+    }
+    if (cam->sink_queue) {
+        CFRelease(cam->sink_queue);
+        cam->sink_queue = NULL;
+    }
+    free(cam->sps_buf);
+    free(cam->pps_buf);
+    free(cam);
 }

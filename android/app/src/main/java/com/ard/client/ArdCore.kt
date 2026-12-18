@@ -107,6 +107,25 @@ object ArdCore {
     @JvmStatic
     external fun nativeKeyEvent(evdevKeycode: Int, pressed: Boolean)
 
+    @JvmStatic
+    external fun nativeCameraConfig(
+        enabled: Boolean,
+        width: Int,
+        height: Int,
+        fps: Int,
+        rotationDeg: Int,
+    ): Boolean
+
+    @JvmStatic
+    external fun nativeCameraFrame(
+        seq: Int,
+        ptsUs: Long,
+        isKeyframe: Boolean,
+        width: Int,
+        height: Int,
+        data: ByteArray,
+    ): Boolean
+
     fun listProfiles(): List<ConnectionProfile> = ConnectionProfile.listFromJson(nativeListProfiles())
 
     fun saveProfile(profile: ConnectionProfile): List<ConnectionProfile> =

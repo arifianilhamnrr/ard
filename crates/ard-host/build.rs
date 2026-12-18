@@ -10,6 +10,7 @@ fn main() {
 fn build_linux() {
     println!("cargo:rerun-if-changed=src/linux/vaapi_enc.c");
     println!("cargo:rerun-if-changed=src/linux/audio.c");
+    println!("cargo:rerun-if-changed=src/linux/camera_dec.c");
 
     let libs = [
         "libavcodec",
@@ -28,6 +29,7 @@ fn build_linux() {
     let mut build = cc::Build::new();
     build.file("src/linux/vaapi_enc.c");
     build.file("src/linux/audio.c");
+    build.file("src/linux/camera_dec.c");
     build.flag_if_supported("-O3");
     build.flag_if_supported("-Wall");
     build.flag_if_supported("-Wno-unused-parameter");
@@ -61,11 +63,13 @@ fn build_macos() {
         "AppKit",
         "CoreGraphics",
         "CoreMedia",
+        "CoreMediaIO",
         "CoreVideo",
         "CoreAudio",
         "AudioToolbox",
         "VideoToolbox",
         "ScreenCaptureKit",
+        "SystemExtensions",
         "ApplicationServices",
         "IOSurface",
     ] {

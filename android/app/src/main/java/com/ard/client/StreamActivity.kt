@@ -1,8 +1,12 @@
 package com.ard.client
 
+import android.Manifest
 import android.content.Context
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.content.res.Configuration
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.os.Bundle
@@ -51,6 +55,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
     private lateinit var imeView: SoftKeyboardBridgeView
     private lateinit var decoder: VideoDecoder
     private lateinit var audioPlayer: AudioPlayer
+    private lateinit var cameraStreamer: CameraStreamer
     private lateinit var touchHandler: TouchInputHandler
 
     private var activeProfile by mutableStateOf(ConnectionProfile())
@@ -61,7 +66,19 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
     private var errorBanner by mutableStateOf<String?>(null)
     private var hudExpanded by mutableStateOf(false)
     private var hudBarHidden by mutableStateOf(false)
+    private var cameraActive by mutableStateOf(false)
+    private var cameraStatus by mutableStateOf("Off")
     private var profileMenuOpen by mutableStateOf(false)
+
+    private val cameraPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            startFrontCamera()
+        } else {
+            cameraStatus = "Permission denied"
+        }
+    }
 
     private fun setHudBarHiddenPersisted(hidden: Boolean) {
         hudBarHidden = hidden
@@ -100,6 +117,12 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
 
         decoder = VideoDecoder(onNeedKeyframe = { ArdCore.nativeRequestKeyframe() })
         audioPlayer = AudioPlayer()
+        cameraStreamer = CameraStreamer(this) { active, status ->
+            mainHandler.post {
+                cameraActive = active
+                cameraStatus = status
+            }
+        }
         touchHandler = TouchInputHandler(
             getTouchMode = { activeProfile.touchMode },
             mapToNormalized = { x, y ->
@@ -396,6 +419,28 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
         imm.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0)
     }
 
+    private fun startFrontCamera() {
+        val rot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { display?.rotation }.getOrNull() ?: android.view.Surface.ROTATION_0
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.rotation
+        }
+        cameraStreamer.start(rot)
+    }
+
+    private fun toggleCamera() {
+        if (cameraStreamer.isRunning) {
+            cameraStreamer.stop()
+            return
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            startFrontCamera()
+        } else {
+            cameraPermLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         enterImmersiveMode()
@@ -504,6 +549,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
     }
 
     override fun onDisconnected(reason: String) {
+        cameraStreamer.stop()
         mainHandler.post {
             isConnected = false
             connectionStatus = reason
@@ -513,6 +559,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
 
     override fun onDestroy() {
         resizeDebounce?.let { mainHandler.removeCallbacks(it) }
+        cameraStreamer.stop()
         ArdCore.nativeStopSession()
         audioPlayer.release()
         decoder.release()
@@ -791,7 +838,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
                                 )
                             }
 
-                            // Action row 2: Audio mode, Keyboard
+                            // Action row 2: Audio mode, Front Webcam
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -810,18 +857,25 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
                                 )
                                 HudChip(
                                     modifier = Modifier.weight(1f),
-                                    icon = ArdIcons.Keyboard,
-                                    label = "Keyboard",
-                                    active = false,
-                                    onClick = { toggleSoftKeyboard() },
+                                    icon = if (cameraActive) ArdIcons.Videocam else ArdIcons.VideocamOff,
+                                    label = if (cameraActive) "Cam On" else "Webcam",
+                                    active = cameraActive,
+                                    onClick = { toggleCamera() },
                                 )
                             }
 
-                            // Action row 3: Switch profile + Disconnect
+                            // Action row 3: Keyboard, Switch profile, Exit
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
+                                HudChip(
+                                    modifier = Modifier.weight(0.75f),
+                                    icon = ArdIcons.Keyboard,
+                                    label = "Keys",
+                                    active = false,
+                                    onClick = { toggleSoftKeyboard() },
+                                )
                                 Box(modifier = Modifier.weight(1f)) {
                                     HudChip(
                                         modifier = Modifier.fillMaxWidth(),
