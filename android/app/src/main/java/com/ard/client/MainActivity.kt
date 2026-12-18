@@ -52,7 +52,7 @@ import kotlinx.coroutines.launch
 import kotlin.concurrent.thread
 import kotlin.math.roundToInt
 
-private const val APP_VERSION_LABEL = "v0.6.0"
+private const val APP_VERSION_LABEL = "v0.7.1"
 
 class MainActivity : ComponentActivity() {
     private var discoveryHelper: LanDiscoveryHelper? = null
@@ -127,11 +127,14 @@ private fun ProfileManagerScreen(
     var discoveredHosts by remember { mutableStateOf<List<DiscoveredHost>>(emptyList()) }
     var editingProfile by remember { mutableStateOf<ConnectionProfile?>(null) }
     var pairDraft by remember { mutableStateOf<PairDraft?>(null) }
+    var gestureSettingsOpen by remember { mutableStateOf(false) }
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    var gestureSettings by remember { mutableStateOf(GestureSettings.load(ctx)) }
     var scanning by remember { mutableStateOf(false) }
 
     val config = LocalConfiguration.current
     val isExpandedTablet = config.screenWidthDp >= 780
-    val hasModalOpen = editingProfile != null || pairDraft != null
+    val hasModalOpen = editingProfile != null || pairDraft != null || gestureSettingsOpen
 
     val bgBlurDp by animateDpAsState(
         targetValue = if (hasModalOpen) 14.dp else 0.dp,
@@ -262,6 +265,16 @@ private fun ProfileManagerScreen(
                                 )
                             }
 
+                            GlassActionPill(
+                                modifier = Modifier.fillMaxWidth(),
+                                icon = ArdIcons.Tune,
+                                label = "Gestures, Zoom & HUD",
+                                onClick = {
+                                    gestureSettings = GestureSettings.load(ctx)
+                                    gestureSettingsOpen = true
+                                },
+                            )
+
                             HorizontalDivider(color = glass.divider)
 
                             HostsSectionContent(
@@ -366,6 +379,14 @@ private fun ProfileManagerScreen(
                                     label = "Pair",
                                     onClick = { pairDraft = PairDraft() },
                                 )
+                                GlassActionPill(
+                                    icon = ArdIcons.Tune,
+                                    label = "Gestures",
+                                    onClick = {
+                                        gestureSettings = GestureSettings.load(ctx)
+                                        gestureSettingsOpen = true
+                                    },
+                                )
                             }
                         }
                     }
@@ -466,6 +487,25 @@ private fun ProfileManagerScreen(
                         },
                     )
                 }
+            }
+        }
+
+        // In-composition Frosted Liquid Glass Overlay for Gestures, Zoom & HUD Settings
+        AnimatedVisibility(
+            visible = gestureSettingsOpen,
+            enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.94f, animationSpec = tween(220)),
+            exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.96f, animationSpec = tween(140)),
+        ) {
+            BackHandler { gestureSettingsOpen = false }
+            FrostedModalOverlay(onDismiss = { gestureSettingsOpen = false }) {
+                GestureSettingsSheetContent(
+                    initial = gestureSettings,
+                    onUpdate = { updated ->
+                        gestureSettings = updated
+                        GestureSettings.save(ctx, updated)
+                    },
+                    onDismiss = { gestureSettingsOpen = false },
+                )
             }
         }
     }

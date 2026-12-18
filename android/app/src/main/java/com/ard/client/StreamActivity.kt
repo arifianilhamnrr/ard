@@ -28,10 +28,12 @@ import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -52,6 +54,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
 
     private lateinit var rootContainer: FrameLayout
     private lateinit var surfaceView: SurfaceView
+    private lateinit var touchLayer: View
     private lateinit var imeView: SoftKeyboardBridgeView
     private lateinit var decoder: VideoDecoder
     private lateinit var audioPlayer: AudioPlayer
@@ -67,6 +70,11 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
     private var errorBanner by mutableStateOf<String?>(null)
     private var hudExpanded by mutableStateOf(false)
     private var hudBarHidden by mutableStateOf(false)
+    private var gestureSettings by mutableStateOf(GestureSettings())
+    private var gestureSettingsOpen by mutableStateOf(false)
+    private var zoomScale by mutableFloatStateOf(1f)
+    private var panX = 0f
+    private var panY = 0f
     private var cameraActive by mutableStateOf(false)
     private var cameraStatus by mutableStateOf("Off")
     private var micActive by mutableStateOf(false)
@@ -125,8 +133,19 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
         applyRefreshRate(activeProfile.fps)
         applyOrientationLock(activeProfile.orientationMode)
 
-        hudBarHidden = getSharedPreferences("ard_hud_prefs", MODE_PRIVATE)
-            .getBoolean("hide_fps_bar", false)
+        gestureSettings = GestureSettings.load(this)
+        hudBarHidden = gestureSettings.startHudHidden ||
+            getSharedPreferences("ard_hud_prefs", MODE_PRIVATE).getBoolean("hide_fps_bar", false)
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (gestureSettingsOpen) {
+                    gestureSettingsOpen = false
+                } else {
+                    hudExpanded = !hudExpanded
+                }
+            }
+        })
 
         decoder = VideoDecoder(onNeedKeyframe = { ArdCore.nativeRequestKeyframe() })
         audioPlayer = AudioPlayer()
@@ -144,26 +163,41 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
         }
         touchHandler = TouchInputHandler(
             getTouchMode = { activeProfile.touchMode },
-            mapToNormalized = { x, y ->
-                val sw = surfaceView.width.toFloat()
-                val sh = surfaceView.height.toFloat()
-                if (sw <= 1f || sh <= 1f) null
-                else Pair((x / sw).coerceIn(0f, 1f), (y / sh).coerceIn(0f, 1f))
-            },
+            getGestureSettings = { gestureSettings },
+            getZoomScale = { zoomScale },
+            mapToNormalized = { ex, ey -> mapScreenToNormalized(ex, ey) },
             onDragArmed = {
                 surfaceView.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
             },
             onRightClickHaptic = {
                 surfaceView.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
             },
+            onZoomPan = { scaleFactor, focusX, focusY, panDx, panDy ->
+                applyZoomPan(scaleFactor, focusX, focusY, panDx, panDy)
+            },
+            onResetZoom = {
+                resetZoom()
+            },
             onToggleHud = {
-                if (hudBarHidden) {
-                    setHudBarHiddenPersisted(false)
+                if (gestureSettingsOpen) {
+                    gestureSettingsOpen = false
+                } else if (hudBarHidden) {
+                    // When FPS bar is hidden, toggling HUD opens/closes the control panel cleanly
+                    // without permanently unhiding the bar unless the user taps "Show Bar".
+                    hudExpanded = !hudExpanded
+                } else if (hudExpanded) {
                     hudExpanded = false
                 } else {
                     setHudBarHiddenPersisted(true)
                     hudExpanded = false
                 }
+            },
+            onToggleKeyboard = {
+                toggleSoftKeyboard()
+            },
+            onSwitchTouchMode = {
+                val next = if (activeProfile.touchMode == "trackpad") "direct" else "trackpad"
+                activeProfile = activeProfile.copy(touchMode = next)
             },
         )
 
@@ -171,17 +205,25 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
             setBackgroundColor(AndroidColor.BLACK)
         }
 
-        surfaceView = object : SurfaceView(this) {
-            override fun onTouchEvent(event: MotionEvent): Boolean {
-                if (hudExpanded) hudExpanded = false
-                return touchHandler.onTouchEvent(event)
-            }
-        }.apply {
+        surfaceView = SurfaceView(this).apply {
             holder.addCallback(this@StreamActivity)
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 Gravity.CENTER,
+            )
+        }
+
+        // Unscaled full-screen touch receiver so pinch/zoom transforms on surfaceView never jitter coordinates
+        touchLayer = object : View(this) {
+            override fun onTouchEvent(event: MotionEvent): Boolean {
+                if (hudExpanded) hudExpanded = false
+                return touchHandler.onTouchEvent(event)
+            }
+        }.apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
             )
         }
 
@@ -203,6 +245,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
 
         rootContainer.addView(imeView)
         rootContainer.addView(surfaceView)
+        rootContainer.addView(touchLayer)
         rootContainer.addView(overlayCompose)
         setContentView(rootContainer)
 
@@ -299,7 +342,65 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
             lp.height = targetH
             lp.gravity = Gravity.CENTER
             surfaceView.layoutParams = lp
+            resetZoom()
         }
+    }
+
+    private fun mapScreenToNormalized(ex: Float, ey: Float): Pair<Float, Float>? {
+        val sw = surfaceView.width.toFloat()
+        val sh = surfaceView.height.toFloat()
+        if (sw <= 1f || sh <= 1f) return null
+        val cx = surfaceView.left + sw * 0.5f
+        val cy = surfaceView.top + sh * 0.5f
+        val sx = (ex - cx - panX) / zoomScale + sw * 0.5f
+        val sy = (ey - cy - panY) / zoomScale + sh * 0.5f
+        return Pair((sx / sw).coerceIn(0f, 1f), (sy / sh).coerceIn(0f, 1f))
+    }
+
+    private fun applyZoomPan(scaleFactor: Float, focusX: Float, focusY: Float, panDx: Float, panDy: Float) {
+        val sw = surfaceView.width.toFloat()
+        val sh = surfaceView.height.toFloat()
+        val rw = rootContainer.width.toFloat()
+        val rh = rootContainer.height.toFloat()
+        if (sw <= 1f || sh <= 1f || rw <= 1f || rh <= 1f) return
+
+        val cx = surfaceView.left + sw * 0.5f
+        val cy = surfaceView.top + sh * 0.5f
+        val maxZ = gestureSettings.maxZoom.coerceIn(2f, 6f)
+        val oldScale = zoomScale
+        val newScale = (oldScale * scaleFactor).coerceIn(1f, maxZ)
+
+        if (newScale <= 1.02f && scaleFactor <= 1.0f) {
+            resetZoom()
+            return
+        }
+
+        val r = newScale / oldScale
+        val rawPanX = focusX + panDx - cx - (focusX - cx - panX) * r
+        val rawPanY = focusY + panDy - cy - (focusY - cy - panY) * r
+        val maxPanX = ((sw * newScale - rw) * 0.5f).coerceAtLeast(0f)
+        val maxPanY = ((sh * newScale - rh) * 0.5f).coerceAtLeast(0f)
+
+        zoomScale = newScale
+        panX = rawPanX.coerceIn(-maxPanX, maxPanX)
+        panY = rawPanY.coerceIn(-maxPanY, maxPanY)
+
+        surfaceView.pivotX = sw * 0.5f
+        surfaceView.pivotY = sh * 0.5f
+        surfaceView.scaleX = zoomScale
+        surfaceView.scaleY = zoomScale
+        surfaceView.translationX = panX
+        surfaceView.translationY = panY
+    }
+
+    private fun resetZoom() {
+        zoomScale = 1f
+        panX = 0f
+        panY = 0f
+        surfaceView.scaleX = 1f
+        surfaceView.scaleY = 1f
+        surfaceView.translationX = 0f
+        surfaceView.translationY = 0f
     }
 
     private fun scheduleLiveResizeCheck(screenW: Int, screenH: Int) {
@@ -489,7 +590,11 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
-            hudExpanded = !hudExpanded
+            if (gestureSettingsOpen) {
+                gestureSettingsOpen = false
+            } else {
+                hudExpanded = !hudExpanded
+            }
             return true
         }
         val evdev = KeyMapper.androidKeyCodeToEvdev(event.keyCode)
@@ -670,32 +775,35 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
                 }
             }
 
-            // Top-right sleek Frosted Liquid Glass FPS capsule (hideable!) + expandable control sheet
+            // Top-right sleek Frosted Liquid Glass FPS capsule (truly hideable!) + expandable control sheet
             Column(
                 modifier = Modifier.align(Alignment.TopEnd),
                 horizontalAlignment = Alignment.End,
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (hudBarHidden && !hudExpanded) {
-                    // Whisper-subtle edge pull handle to restore FPS bar (or 3-finger tap anywhere)
-                    Box(
-                        modifier = Modifier
-                            .size(width = 44.dp, height = 24.dp)
-                            .clickable {
-                                setHudBarHiddenPersisted(false)
-                                hudExpanded = true
-                            },
-                        contentAlignment = Alignment.TopEnd,
-                    ) {
+                    if (gestureSettings.hudHideMode == GestureSettings.HUD_HIDE_CORNER_HANDLE) {
+                        // Optional legacy corner pull handle (disabled by default in TRULY_HIDDEN mode)
                         Box(
                             modifier = Modifier
-                                .padding(top = 2.dp, end = 2.dp)
-                                .size(width = 24.dp, height = 3.5.dp)
-                                .clip(RoundedCornerShape(99.dp))
-                                .background(Color.White.copy(alpha = 0.24f))
-                        )
+                                .size(width = 44.dp, height = 24.dp)
+                                .clickable {
+                                    setHudBarHiddenPersisted(false)
+                                    hudExpanded = true
+                                },
+                            contentAlignment = Alignment.TopEnd,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .padding(top = 2.dp, end = 2.dp)
+                                    .size(width = 24.dp, height = 3.5.dp)
+                                    .clip(RoundedCornerShape(99.dp))
+                                    .background(Color.White.copy(alpha = 0.24f))
+                            )
+                        }
                     }
-                } else {
+                    // In HUD_HIDE_TRULY_HIDDEN mode: render NOTHING here so top-right clicks pass 100% through!
+                } else if (!hudBarHidden) {
                     LiquidGlassSurface(
                         cornerRadius = 999.dp,
                         material = GlassMaterialMode.FROSTED,
@@ -747,6 +855,15 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
                                     fontSize = 10.5.sp,
                                     fontFamily = GeistMonoFontFamily,
                                 )
+                                if (zoomScale > 1.02f) {
+                                    Text(
+                                        text = "· ${"%.1f".format(zoomScale)}×",
+                                        color = glass.accent,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontFamily = GeistMonoFontFamily,
+                                    )
+                                }
                             } else {
                                 Text(
                                     text = "ARD",
@@ -772,7 +889,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
                         elevated = true,
                     ) {
                         Column(
-                            modifier = Modifier.padding(12.dp).widthIn(min = 248.dp, max = 300.dp),
+                            modifier = Modifier.padding(12.dp).widthIn(min = 256.dp, max = 310.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             val mbps = stats.bitrateKbps / 1000f
@@ -804,21 +921,25 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
                                         .background(glass.glassSubtle)
                                         .border(0.7.dp, glass.hairline.copy(alpha = 0.4f), RoundedCornerShape(999.dp))
                                         .clickable {
-                                            setHudBarHiddenPersisted(true)
-                                            hudExpanded = false
+                                            if (hudBarHidden) {
+                                                setHudBarHiddenPersisted(false)
+                                            } else {
+                                                setHudBarHiddenPersisted(true)
+                                                hudExpanded = false
+                                            }
                                         }
                                         .padding(horizontal = 8.dp, vertical = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
                                     Icon(
-                                        ArdIcons.VisibilityOff,
-                                        contentDescription = "Hide FPS bar",
+                                        if (hudBarHidden) ArdIcons.Visibility else ArdIcons.VisibilityOff,
+                                        contentDescription = if (hudBarHidden) "Show FPS bar" else "Hide FPS bar",
                                         tint = glass.textSecondary,
                                         modifier = Modifier.size(12.dp),
                                     )
                                     Text(
-                                        text = "Hide",
+                                        text = if (hudBarHidden) "Show Bar" else "Hide Bar",
                                         color = glass.textSecondary,
                                         style = MaterialTheme.typography.labelSmall,
                                     )
@@ -904,7 +1025,33 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
                                 )
                             }
 
-                            // Action row 3: Keyboard, Switch profile, Exit
+                            // Action row 3: Gestures & Zoom reset
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                HudChip(
+                                    modifier = Modifier.weight(1f),
+                                    icon = ArdIcons.Tune,
+                                    label = "Gestures & HUD",
+                                    active = gestureSettingsOpen,
+                                    onClick = {
+                                        hudExpanded = false
+                                        gestureSettingsOpen = true
+                                    },
+                                )
+                                if (zoomScale > 1.02f) {
+                                    HudChip(
+                                        modifier = Modifier.weight(0.75f),
+                                        icon = ArdIcons.ZoomIn,
+                                        label = "${"%.1f".format(zoomScale)}× Reset",
+                                        active = true,
+                                        onClick = { resetZoom() },
+                                    )
+                                }
+                            }
+
+                            // Action row 4: Keyboard, Switch profile, Exit
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -965,6 +1112,44 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
                                 )
                             }
                         }
+                    }
+                }
+            }
+
+            // Live Gesture, Zoom & HUD Settings Modal inside StreamActivity
+            if (gestureSettingsOpen) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(glass.dialogScrim)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = { gestureSettingsOpen = false },
+                        )
+                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .widthIn(min = 320.dp, max = 480.dp)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = {},
+                            ),
+                    ) {
+                        GestureSettingsSheetContent(
+                            initial = gestureSettings,
+                            onUpdate = { updated ->
+                                gestureSettings = updated
+                                GestureSettings.save(this@StreamActivity, updated)
+                                if (updated.pinchAction != GestureSettings.PINCH_LOCAL_ZOOM && zoomScale > 1.01f) {
+                                    resetZoom()
+                                }
+                            },
+                            onDismiss = { gestureSettingsOpen = false },
+                        )
                     }
                 }
             }
