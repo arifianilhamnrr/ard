@@ -377,3 +377,38 @@ pub extern "system" fn Java_com_ard_client_ArdCore_nativeCameraFrame(
     });
     u8::from(ok)
 }
+
+#[no_mangle]
+pub extern "system" fn Java_com_ard_client_ArdCore_nativeMicConfig(
+    _env: JNIEnv,
+    _class: JClass,
+    enabled: jboolean,
+    sample_rate: jint,
+    channels: jint,
+) -> jboolean {
+    let ok = client::send_control_or_input(Message::MicConfig(ard_proto::MicConfigMsg {
+        enabled: enabled != 0,
+        sample_rate: sample_rate.max(8000) as u32,
+        channels: channels.clamp(1, 2) as u8,
+    }));
+    u8::from(ok)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_ard_client_ArdCore_nativeMicFrame(
+    env: JNIEnv,
+    _class: JClass,
+    seq: jint,
+    pts_us: jni::sys::jlong,
+    data: jni::objects::JByteArray,
+) -> jboolean {
+    let Ok(bytes) = env.convert_byte_array(&data) else {
+        return 0;
+    };
+    let ok = client::send_control_or_input(Message::MicFrame {
+        seq: seq as u32,
+        pts_us: pts_us.max(0) as u64,
+        data: bytes,
+    });
+    u8::from(ok)
+}

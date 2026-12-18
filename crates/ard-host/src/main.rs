@@ -26,8 +26,8 @@ use log::{debug, error, info, warn};
 use crate::auth::AuthManager;
 use crate::backend::{
     init_environment, spawn_input, BackendConfig, InputCommand, PlatformAudioStreamer,
-    PlatformCameraSink, PlatformInputHandle, PlatformSession, StreamParams, StreamSession,
-    TrayController, TrayStatus,
+    PlatformCameraSink, PlatformInputHandle, PlatformMicSink, PlatformSession, StreamParams,
+    StreamSession, TrayController, TrayStatus,
 };
 
 #[derive(Parser, Debug)]
@@ -625,6 +625,7 @@ fn handle_connection(
         .name("ard-reader".into())
         .spawn(move || {
             let mut cam_sink: Option<PlatformCameraSink> = None;
+            let mut mic_sink: Option<PlatformMicSink> = None;
             while !reader_stop.load(Ordering::Relaxed) {
                 match read_message(&mut reader) {
                     Ok(Message::PointerAbs { x, y }) => {
@@ -675,6 +676,26 @@ fn handle_connection(
                     }) => {
                         if let Some(ref mut sink) = cam_sink {
                             sink.submit_h264(&data, pts_us, (flags & FRAME_FLAG_KEYFRAME) != 0);
+                        }
+                    }
+                    Ok(Message::MicConfig(mic_cfg)) => {
+                        drop(mic_sink.take());
+                        if mic_cfg.enabled {
+                            match PlatformMicSink::start(mic_cfg.sample_rate, mic_cfg.channels) {
+                                Ok(sink) => {
+                                    mic_sink = Some(sink);
+                                }
+                                Err(e) => {
+                                    warn!("Virtual microphone start warning: {e}");
+                                }
+                            }
+                        } else {
+                            info!("Tablet microphone stopped by client");
+                        }
+                    }
+                    Ok(Message::MicFrame { data, .. }) => {
+                        if let Some(ref mut sink) = mic_sink {
+                            sink.submit_pcm16(&data);
                         }
                     }
                     Ok(Message::Ping(ts)) => {

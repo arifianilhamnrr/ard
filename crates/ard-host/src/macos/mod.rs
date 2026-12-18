@@ -286,6 +286,55 @@ impl Drop for MacCameraSink {
     }
 }
 
+/* ===================== NATIVE COREAUDIO VIRTUAL MIC SINK ===================== */
+
+#[repr(C)]
+struct ArdMacMicRaw {
+    _private: [u8; 0],
+}
+
+pub struct MacMicSink {
+    raw: *mut ArdMacMicRaw,
+}
+
+unsafe impl Send for MacMicSink {}
+
+impl MacMicSink {
+    pub fn start(sample_rate: u32, channels: u8) -> Result<Self, String> {
+        let raw = unsafe { ard_mac_mic_create(sample_rate as c_int, channels as c_int) };
+        if raw.is_null() {
+            return Err(
+                "ARD Tablet Mic driver not installed yet. Click Menu Bar -> 'Install / Enable Virtual Mic…' or install via .pkg."
+                    .into(),
+            );
+        }
+        info!(
+            "macOS native virtual microphone active ('ARD Tablet Mic', {}Hz {}ch PCM16)",
+            sample_rate, channels
+        );
+        Ok(Self { raw })
+    }
+
+    pub fn submit_pcm16(&mut self, data: &[u8]) {
+        if self.raw.is_null() || data.is_empty() {
+            return;
+        }
+        unsafe {
+            ard_mac_mic_push_pcm16(self.raw, data.as_ptr(), data.len() as c_int);
+        }
+    }
+}
+
+impl Drop for MacMicSink {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { ard_mac_mic_destroy(self.raw) };
+            self.raw = std::ptr::null_mut();
+            info!("macOS native virtual microphone stopped");
+        }
+    }
+}
+
 /* ===================== VIDEO + VIRTUAL DISPLAY + INPUT ===================== */
 
 #[repr(C)]
@@ -353,6 +402,10 @@ extern "C" {
         pts_us: u64,
     ) -> c_int;
     fn ard_mac_camera_destroy(cam: *mut ArdMacCameraRaw);
+
+    fn ard_mac_mic_create(sample_rate: c_int, channels: c_int) -> *mut ArdMacMicRaw;
+    fn ard_mac_mic_push_pcm16(mic: *mut ArdMacMicRaw, data: *const u8, len: c_int) -> c_int;
+    fn ard_mac_mic_destroy(mic: *mut ArdMacMicRaw);
 
     fn ard_mac_tray_init_and_run(
         initial_status: *const c_char,

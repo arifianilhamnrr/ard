@@ -4,6 +4,7 @@ pub mod capture;
 pub mod encoder;
 pub mod hyprland;
 pub mod input;
+pub mod mic;
 pub mod tray;
 
 use std::fs::{self, File, OpenOptions};
@@ -28,6 +29,7 @@ pub fn init_environment(cfg: &BackendConfig) {
     if let Err(e) = hyprland::ensure_headless_output(&cfg.output_name) {
         warn!("Initial Hyprland headless check warning: {e}");
     }
+    camera::ensure_standby_started();
 }
 
 pub fn spawn_input(cfg: &BackendConfig) -> PlatformInputHandle {

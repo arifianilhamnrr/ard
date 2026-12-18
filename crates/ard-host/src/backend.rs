@@ -41,7 +41,9 @@ pub struct BackendConfig {
 pub use crate::linux::{
     audio::AudioStreamer as PlatformAudioStreamer,
     camera::LinuxCameraSink as PlatformCameraSink,
-    init_environment, read_host_telemetry, spawn_input,
+    init_environment,
+    mic::LinuxMicSink as PlatformMicSink,
+    read_host_telemetry, spawn_input,
     tray::{TrayController, TrayStatus},
     LinuxStreamSession as PlatformSession, PlatformInputHandle,
 };
@@ -49,8 +51,8 @@ pub use crate::linux::{
 #[cfg(target_os = "macos")]
 pub use crate::macos::{
     init_environment, read_host_telemetry, spawn_input, MacAudioStreamer as PlatformAudioStreamer,
-    MacCameraSink as PlatformCameraSink, MacStreamSession as PlatformSession, PlatformInputHandle,
-    TrayController, TrayStatus,
+    MacCameraSink as PlatformCameraSink, MacMicSink as PlatformMicSink,
+    MacStreamSession as PlatformSession, PlatformInputHandle, TrayController, TrayStatus,
 };
 
 pub trait StreamSession {

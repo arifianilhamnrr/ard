@@ -86,6 +86,13 @@ pub struct CameraConfigMsg {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MicConfigMsg {
+    pub enabled: bool,
+    pub sample_rate: u32,
+    pub channels: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HelloMsg {
     pub protocol_version: u32,
     pub client_name: String,
@@ -216,6 +223,8 @@ pub enum MsgType {
     AudioFrame = 0x13,
     CameraConfig = 0x14,
     CameraFrame = 0x15,
+    MicConfig = 0x16,
+    MicFrame = 0x17,
     PointerAbs = 0x20,
     PointerRel = 0x21,
     PointerBtn = 0x22,
@@ -243,6 +252,8 @@ impl TryFrom<u8> for MsgType {
             0x13 => Ok(Self::AudioFrame),
             0x14 => Ok(Self::CameraConfig),
             0x15 => Ok(Self::CameraFrame),
+            0x16 => Ok(Self::MicConfig),
+            0x17 => Ok(Self::MicFrame),
             0x20 => Ok(Self::PointerAbs),
             0x21 => Ok(Self::PointerRel),
             0x22 => Ok(Self::PointerBtn),
@@ -287,6 +298,12 @@ pub enum Message {
         flags: u8,
         width: u32,
         height: u32,
+        data: Vec<u8>,
+    },
+    MicConfig(MicConfigMsg),
+    MicFrame {
+        seq: u32,
+        pts_us: u64,
         data: Vec<u8>,
     },
     PointerAbs {
@@ -452,6 +469,28 @@ pub fn write_message<W: Write>(writer: &mut W, msg: &Message) -> Result<(), Prot
             writer.write_all(data)?;
             Ok(())
         }
+        Message::MicConfig(m) => {
+            let body = serde_json::to_vec(m)?;
+            write_frame(writer, MsgType::MicConfig, 0, &body)
+        }
+        Message::MicFrame { seq, pts_us, data } => {
+            let total_len = 12usize
+                .checked_add(data.len())
+                .ok_or(ProtoError::PayloadTooLarge(usize::MAX))?;
+            if total_len > MAX_PAYLOAD_LEN {
+                return Err(ProtoError::PayloadTooLarge(total_len));
+            }
+            header[2] = MsgType::MicFrame as u8;
+            header[3] = 0;
+            header[4..8].copy_from_slice(&(total_len as u32).to_be_bytes());
+            let mut meta = [0u8; 12];
+            meta[0..4].copy_from_slice(&seq.to_be_bytes());
+            meta[4..12].copy_from_slice(&pts_us.to_be_bytes());
+            writer.write_all(&header)?;
+            writer.write_all(&meta)?;
+            writer.write_all(data)?;
+            Ok(())
+        }
         Message::PointerAbs { x, y } => {
             let mut body = [0u8; 8];
             body[0..4].copy_from_slice(&x.to_be_bytes());
@@ -587,6 +626,16 @@ pub fn read_message<R: Read>(reader: &mut R) -> Result<Message, ProtoError> {
                 height,
                 data,
             })
+        }
+        MsgType::MicConfig => Ok(Message::MicConfig(serde_json::from_slice(&body)?)),
+        MsgType::MicFrame => {
+            if body.len() < 12 {
+                return Err(ProtoError::MalformedPayload(MsgType::MicFrame));
+            }
+            let seq = u32::from_be_bytes(body[0..4].try_into().unwrap());
+            let pts_us = u64::from_be_bytes(body[4..12].try_into().unwrap());
+            let data = body.split_off(12);
+            Ok(Message::MicFrame { seq, pts_us, data })
         }
         MsgType::PointerAbs => {
             if body.len() != 8 {

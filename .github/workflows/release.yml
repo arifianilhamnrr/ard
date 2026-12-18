@@ -9,7 +9,7 @@ on:
       tag:
         description: "Release tag (e.g. v0.5.2)"
         required: false
-        default: "v0.6.0"
+        default: "v0.7.0"
 
 permissions:
   contents: write
@@ -219,9 +219,9 @@ jobs:
             - **macOS (Apple Silicon & Intel Hackintosh Universal):**
               - `ARD-Host-${{ steps.ver.outputs.tag }}-macos-universal.dmg` (drag `ARD Host.app` to Applications)
               - `ARD-Host-${{ steps.ver.outputs.tag }}-macos-universal.pkg` (native installer + `/usr/local/bin/ard-host` CLI)
-              - Includes **built-in Virtual Display (`CGVirtualDisplay`)** (no BetterDisplay needed) and **bundled `adb`** for automatic USB `adb reverse`!
+              - Includes **built-in Virtual Display (`CGVirtualDisplay`)** (no BetterDisplay needed), **bundled `adb`**, **Native Virtual Camera (`CMIOExtension`)**, and **Native Virtual Mic (`ARDMic.driver` CoreAudio HAL)**!
             - **Linux (x86_64 Hyprland / Wayland VAAPI):**
-              - `ard-host-${{ steps.ver.outputs.tag }}-linux-x86_64.tar.gz`
-            - **Android Tablet (`arm64-v8a`, ~2.7 MB slim release APK):**
-              - `ard-client-${{ steps.ver.outputs.tag }}.apk` (AGSL Liquid Glass 2.0 UI, live host temperature HUD, HEVC + HW H.264, Opus Surround Audio)
+              - `ard-host-${{ steps.ver.outputs.tag }}-linux-x86_64.tar.gz` (persistent `1280×720@30` MJPEG `v4l2loopback` virtual webcam + PipeWire/PulseAudio `ARD_Tablet_Mic` virtual microphone)
+            - **Android Tablet (`arm64-v8a`, ~3 MB slim release APK):**
+              - `ard-client-${{ steps.ver.outputs.tag }}.apk` (AGSL Liquid Glass UI, live host temperature HUD, HEVC + HW H.264, Opus Surround Audio, Front Camera & AEC Microphone streaming)
           files: release-files/*

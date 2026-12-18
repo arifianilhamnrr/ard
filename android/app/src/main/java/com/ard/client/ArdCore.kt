@@ -126,6 +126,20 @@ object ArdCore {
         data: ByteArray,
     ): Boolean
 
+    @JvmStatic
+    external fun nativeMicConfig(
+        enabled: Boolean,
+        sampleRate: Int,
+        channels: Int,
+    ): Boolean
+
+    @JvmStatic
+    external fun nativeMicFrame(
+        seq: Int,
+        ptsUs: Long,
+        data: ByteArray,
+    ): Boolean
+
     fun listProfiles(): List<ConnectionProfile> = ConnectionProfile.listFromJson(nativeListProfiles())
 
     fun saveProfile(profile: ConnectionProfile): List<ConnectionProfile> =

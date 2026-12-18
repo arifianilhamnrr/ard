@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-TAG="${1:-v0.6.0}"
+TAG="${1:-v0.7.0}"
 CLEAN_VER="${TAG#v}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="$ROOT_DIR/out"
@@ -38,6 +38,64 @@ lipo -create "$OUT_DIR/ard-camera-ext-arm64" "$OUT_DIR/ard-camera-ext-x86_64" -o
 chmod +x "$OUT_DIR/ard-camera-ext"
 file "$OUT_DIR/ard-camera-ext"
 
+# 2b. Build Universal Native CoreAudio Virtual Mic AudioServerPlugIn (ARDMic.driver)
+echo "==> Building native CoreAudio HAL Virtual Mic (ARDMic.driver)..."
+MIC_DRV_SRC="$ROOT_DIR/macos/audio_driver/ard_mic_driver.c"
+MIC_DRV_FLAGS=(
+  -bundle -O2 -Wall -Wno-unused-parameter
+  -mmacosx-version-min=13.0
+  -framework CoreAudio
+  -framework CoreFoundation
+)
+clang -arch arm64  "${MIC_DRV_FLAGS[@]}" "$MIC_DRV_SRC" -o "$OUT_DIR/ard-mic-arm64"
+clang -arch x86_64 "${MIC_DRV_FLAGS[@]}" "$MIC_DRV_SRC" -o "$OUT_DIR/ard-mic-x86_64"
+lipo -create "$OUT_DIR/ard-mic-arm64" "$OUT_DIR/ard-mic-x86_64" -output "$OUT_DIR/ARDMic"
+file "$OUT_DIR/ARDMic"
+
+MIC_DRV="$OUT_DIR/ARDMic.driver"
+rm -rf "$MIC_DRV"
+mkdir -p "$MIC_DRV/Contents/MacOS"
+cp "$OUT_DIR/ARDMic" "$MIC_DRV/Contents/MacOS/ARDMic"
+cat > "$MIC_DRV/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleExecutable</key>
+  <string>ARDMic</string>
+  <key>CFBundleIdentifier</key>
+  <string>com.ard.host.mic.driver</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>ARDMic</string>
+  <key>CFBundlePackageType</key>
+  <string>BNDL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${CLEAN_VER}</string>
+  <key>CFBundleVersion</key>
+  <string>${CLEAN_VER}</string>
+  <key>CFPlugInFactories</key>
+  <dict>
+    <key>4F8E9C12-7A3B-4D65-91E2-8C0B4E73A101</key>
+    <string>ARDMic_Create</string>
+  </dict>
+  <key>CFPlugInTypes</key>
+  <dict>
+    <key>443ABAB8-E7B3-491A-B985-BEB9187030DB</key>
+    <array>
+      <string>4F8E9C12-7A3B-4D65-91E2-8C0B4E73A101</string>
+    </array>
+  </dict>
+  <key>AudioServerPlugIn_MachServices</key>
+  <array/>
+</dict>
+</plist>
+EOF
+codesign --force --sign - "$MIC_DRV"
+
 # 3. Assemble ARD Host.app bundle (native Menu Bar app + bundled adb + embedded CMIO Camera Extension)
 APP="$OUT_DIR/ARD Host.app"
 CAM_EXT="$APP/Contents/Library/SystemExtensions/com.ard.host.camera.systemextension"
@@ -47,6 +105,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$CAM_EXT/Contents/MacO
 cp "$OUT_DIR/ard-host" "$APP/Contents/MacOS/ard-host"
 cp "$OUT_DIR/adb" "$APP/Contents/MacOS/adb"
 cp "$OUT_DIR/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+cp -R "$MIC_DRV" "$APP/Contents/Resources/ARDMic.driver"
 cp "$OUT_DIR/ard-camera-ext" "$CAM_EXT/Contents/MacOS/com.ard.host.camera"
 chmod +x "$APP/Contents/MacOS/ard-host" "$APP/Contents/MacOS/adb" "$CAM_EXT/Contents/MacOS/com.ard.host.camera"
 
@@ -219,17 +278,19 @@ hdiutil create \
   -ov -format UDZO \
   "$OUT_DIR/ARD-Host-${TAG}-macos-universal.dmg"
 
-# 6. Build macOS Universal PKG Installer (installs /Applications/ARD Host.app + /usr/local/bin/ard-host)
+# 6. Build macOS Universal PKG Installer (installs /Applications/ARD Host.app + /usr/local/bin/ard-host + ARDMic.driver)
 PKG_ROOT="$OUT_DIR/pkg_root"
 PKG_SCRIPTS="$OUT_DIR/pkg_scripts"
 rm -rf "$PKG_ROOT" "$PKG_SCRIPTS"
-mkdir -p "$PKG_ROOT/Applications" "$PKG_SCRIPTS"
+mkdir -p "$PKG_ROOT/Applications" "$PKG_ROOT/Library/Audio/Plug-Ins/HAL" "$PKG_SCRIPTS"
 cp -R "$APP" "$PKG_ROOT/Applications/"
+cp -R "$MIC_DRV" "$PKG_ROOT/Library/Audio/Plug-Ins/HAL/"
 
 cat > "$PKG_SCRIPTS/postinstall" <<'POST'
 #!/usr/bin/env bash
 mkdir -p /usr/local/bin
 ln -sf "/Applications/ARD Host.app/Contents/MacOS/ard-host" /usr/local/bin/ard-host
+killall -9 coreaudiod >/dev/null 2>&1 || true
 exit 0
 POST
 chmod +x "$PKG_SCRIPTS/postinstall"

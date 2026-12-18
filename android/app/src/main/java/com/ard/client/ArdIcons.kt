@@ -323,4 +323,33 @@ object ArdIcons {
             lineTo(19.73f, 21f); lineTo(21f, 19.73f); lineTo(3.27f, 2f); close()
         }
     }
+
+    val Mic: ImageVector by lazy {
+        vec("Mic") {
+            moveTo(12f, 14f); curveTo(13.66f, 14f, 15f, 12.66f, 15f, 11f); verticalLineTo(5f)
+            curveTo(15f, 3.34f, 13.66f, 2f, 12f, 2f); curveTo(10.34f, 2f, 9f, 3.34f, 9f, 5f)
+            verticalLineTo(11f); curveTo(9f, 12.66f, 10.34f, 14f, 12f, 14f); close()
+            moveTo(17f, 11f); curveTo(17f, 13.76f, 14.76f, 16f, 12f, 16f)
+            curveTo(9.24f, 16f, 7f, 13.76f, 7f, 11f); horizontalLineTo(5f)
+            curveTo(5f, 14.53f, 7.61f, 17.43f, 11f, 17.92f); verticalLineTo(21f); horizontalLineTo(13f)
+            verticalLineTo(17.92f); curveTo(16.39f, 17.43f, 19f, 14.53f, 19f, 11f); horizontalLineTo(17f); close()
+        }
+    }
+
+    val MicOff: ImageVector by lazy {
+        vec("MicOff") {
+            moveTo(19f, 11f); horizontalLineTo(17.3f); curveTo(17.3f, 11.74f, 17.14f, 12.43f, 16.87f, 13.05f)
+            lineTo(18.1f, 14.28f); curveTo(18.66f, 13.3f, 19f, 12.19f, 19f, 11f); close()
+            moveTo(14.98f, 11.17f); curveTo(14.98f, 11.11f, 15f, 11.06f, 15f, 11f); verticalLineTo(5f)
+            curveTo(15f, 3.34f, 13.66f, 2f, 12f, 2f); curveTo(10.34f, 2f, 9f, 3.34f, 9f, 5f)
+            verticalLineTo(5.18f); lineTo(14.98f, 11.17f); close()
+            moveTo(4.27f, 3f); lineTo(3f, 4.27f); lineTo(9.01f, 10.28f); verticalLineTo(11f)
+            curveTo(9.01f, 12.66f, 10.34f, 14f, 12f, 14f); curveTo(12.22f, 14f, 12.44f, 13.97f, 12.65f, 13.92f)
+            lineTo(14.31f, 15.58f); curveTo(13.6f, 15.91f, 12.81f, 16.1f, 12f, 16.1f)
+            curveTo(9.24f, 16.1f, 6.7f, 14f, 6.7f, 11f); horizontalLineTo(5f)
+            curveTo(5f, 14.41f, 7.72f, 17.23f, 11f, 17.72f); verticalLineTo(21f); horizontalLineTo(13f)
+            verticalLineTo(17.72f); curveTo(13.91f, 17.59f, 14.77f, 17.27f, 15.54f, 16.82f)
+            lineTo(19.73f, 21f); lineTo(21f, 19.73f); lineTo(4.27f, 3f); close()
+        }
+    }
 }

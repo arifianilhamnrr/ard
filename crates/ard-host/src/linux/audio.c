@@ -159,3 +159,71 @@ void ard_audio_close(ArdAudioCap *cap) {
     free(cap->pcm_buf);
     free(cap);
 }
+
+/* ---- Virtual Microphone Playback Feeder (writes tablet PCM16 into ard_mic_sink) ---- */
+
+typedef struct {
+    pa_simple *pa;
+} ArdMicOut;
+
+ArdMicOut *ard_mic_open(const char *sink_name, int sample_rate, int channels) {
+    if (sample_rate < 8000 || sample_rate > 96000) sample_rate = 48000;
+    if (channels < 1 || channels > 2) channels = 1;
+
+    pa_sample_spec ss = {
+        .format = PA_SAMPLE_S16LE,
+        .rate = (uint32_t)sample_rate,
+        .channels = (uint8_t)channels,
+    };
+
+    /* 20ms target latency buffer */
+    uint32_t frame_bytes = (uint32_t)((sample_rate / 100) * channels * 2);
+    pa_buffer_attr attr = {
+        .maxlength = frame_bytes * 6,
+        .tlength = frame_bytes * 2,
+        .prebuf = frame_bytes,
+        .minreq = frame_bytes,
+        .fragsize = (uint32_t)-1,
+    };
+
+    int pa_err = 0;
+    pa_simple *pa = pa_simple_new(
+        NULL,
+        "ARD Host Mic",
+        PA_STREAM_PLAYBACK,
+        (sink_name && sink_name[0]) ? sink_name : NULL,
+        "ARD Tablet Microphone",
+        &ss,
+        NULL,
+        &attr,
+        &pa_err
+    );
+    if (!pa) {
+        fprintf(stderr, "[ard-mic] pa_simple_new('%s') failed: %s\n",
+                sink_name ? sink_name : "default", pa_strerror(pa_err));
+        return NULL;
+    }
+
+    ArdMicOut *m = (ArdMicOut *)calloc(1, sizeof(ArdMicOut));
+    if (!m) {
+        pa_simple_free(pa);
+        return NULL;
+    }
+    m->pa = pa;
+    return m;
+}
+
+int ard_mic_write(ArdMicOut *m, const uint8_t *pcm, int len) {
+    if (!m || !m->pa || !pcm || len <= 0) return -1;
+    int pa_err = 0;
+    if (pa_simple_write(m->pa, pcm, (size_t)len, &pa_err) < 0) {
+        return -1;
+    }
+    return 0;
+}
+
+void ard_mic_close(ArdMicOut *m) {
+    if (!m) return;
+    if (m->pa) pa_simple_free(m->pa);
+    free(m);
+}

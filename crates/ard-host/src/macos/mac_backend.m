@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
+#include <pthread.h>
 #include <unistd.h>
 #include <math.h>
 
@@ -1324,6 +1325,12 @@ static ArdMacTrayDelegate *g_tray_delegate = nil;
     camExtItem.target = self;
     [menu addItem:camExtItem];
 
+    NSMenuItem *micExtItem = [[NSMenuItem alloc] initWithTitle:@"Install / Enable Virtual Mic…"
+                                                        action:@selector(installMicDriverAction:)
+                                                 keyEquivalent:@""];
+    micExtItem.target = self;
+    [menu addItem:micExtItem];
+
     [menu addItem:[NSMenuItem separatorItem]];
 
     NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"Quit ARD Host"
@@ -1390,6 +1397,11 @@ static ArdMacTrayDelegate *g_tray_delegate = nil;
 - (void)installCameraExtAction:(id)sender {
     extern void ard_mac_activate_camera_extension(void);
     ard_mac_activate_camera_extension();
+}
+
+- (void)installMicDriverAction:(id)sender {
+    extern void ard_mac_install_mic_driver(void);
+    ard_mac_install_mic_driver();
 }
 
 - (void)quitAction:(id)sender {
@@ -1839,4 +1851,232 @@ void ard_mac_camera_destroy(ArdMacCameraSink *cam) {
     free(cam->sps_buf);
     free(cam->pps_buf);
     free(cam);
+}
+
+/* ===================== NATIVE COREAUDIO VIRTUAL MICROPHONE SINK =====================
+ * Feeds incoming 48kHz mono PCM16 tablet mic frames into the bundled CoreAudio HAL
+ * AudioServerPlugIn ("ARD Tablet Mic", UID com.ard.host.mic.device) via AudioQueue,
+ * and automatically switches/restores macOS default input device.
+ */
+
+#define ARD_MAC_MIC_NUM_BUFS 8
+#define ARD_MAC_MIC_BUF_BYTES 4096
+
+typedef struct ArdMacMicSink {
+    AudioQueueRef queue;
+    AudioQueueBufferRef bufs[ARD_MAC_MIC_NUM_BUFS];
+    int free_stack[ARD_MAC_MIC_NUM_BUFS];
+    int free_count;
+    pthread_mutex_t mu;
+    AudioDeviceID prev_default_input;
+    int restored_default;
+    _Atomic int stopping;
+} ArdMacMicSink;
+
+static AudioDeviceID ard_mac_find_mic_device(void) {
+    CFStringRef uid = CFSTR("com.ard.host.mic.device");
+    AudioDeviceID devID = kAudioObjectUnknown;
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyTranslateUIDToDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 size = sizeof(devID);
+    OSStatus st = AudioObjectGetPropertyData(
+        kAudioObjectSystemObject, &addr, sizeof(uid), &uid, &size, &devID
+    );
+    if (st == noErr && devID != kAudioObjectUnknown) {
+        return devID;
+    }
+    return kAudioObjectUnknown;
+}
+
+static AudioDeviceID ard_mac_get_default_input_device(void) {
+    AudioDeviceID devID = kAudioObjectUnknown;
+    UInt32 size = sizeof(devID);
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyDefaultInputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, &devID) == noErr) {
+        return devID;
+    }
+    return kAudioObjectUnknown;
+}
+
+static void ard_mac_set_default_input_device(AudioDeviceID devID) {
+    if (devID == kAudioObjectUnknown) return;
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyDefaultInputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    AudioObjectSetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, sizeof(devID), &devID);
+}
+
+static void ard_mac_mic_aq_callback(void *inUserData, AudioQueueRef inAQ, AudioQueueBufferRef inBuffer) {
+    (void)inAQ;
+    ArdMacMicSink *m = (ArdMacMicSink *)inUserData;
+    if (!m || atomic_load(&m->stopping)) return;
+    pthread_mutex_lock(&m->mu);
+    for (int i = 0; i < ARD_MAC_MIC_NUM_BUFS; i++) {
+        if (m->bufs[i] == inBuffer && m->free_count < ARD_MAC_MIC_NUM_BUFS) {
+            m->free_stack[m->free_count++] = i;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&m->mu);
+}
+
+void ard_mac_install_mic_driver(void) {
+    @autoreleasepool {
+        NSString *resPath = [[NSBundle mainBundle] resourcePath];
+        NSString *srcDriver = [resPath stringByAppendingPathComponent:@"ARDMic.driver"];
+        if (![[NSFileManager defaultManager] fileExistsAtPath:srcDriver]) {
+            NSAlert *a = [[NSAlert alloc] init];
+            a.messageText = @"ARDMic.driver Not Found in App Bundle";
+            a.informativeText = @"Please install ARD Host using the .pkg installer or ensure ARD Host.app was packaged cleanly.";
+            [a runModal];
+            return;
+        }
+        NSString *cmd = [NSString stringWithFormat:
+            @"do shell script \"mkdir -p /Library/Audio/Plug-Ins/HAL && rm -rf /Library/Audio/Plug-Ins/HAL/ARDMic.driver && cp -R '%@' /Library/Audio/Plug-Ins/HAL/ARDMic.driver && chown -R root:wheel /Library/Audio/Plug-Ins/HAL/ARDMic.driver && killall -9 coreaudiod || true\" with administrator privileges",
+            srcDriver];
+        NSAppleScript *script = [[NSAppleScript alloc] initWithSource:cmd];
+        NSDictionary *errInfo = nil;
+        [script executeAndReturnError:&errInfo];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSAlert *a = [[NSAlert alloc] init];
+            if (errInfo) {
+                a.messageText = @"Virtual Mic Installation Cancelled or Failed";
+                a.informativeText = [NSString stringWithFormat:@"%@", errInfo[NSAppleScriptErrorMessage] ?: errInfo];
+            } else {
+                a.messageText = @"ARD Tablet Mic Installed";
+                a.informativeText = @"CoreAudio has been reloaded. 'ARD Tablet Mic' is now available in Zoom, Meet, Discord, FaceTime, and System Settings -> Sound -> Input.";
+            }
+            [a runModal];
+        });
+    }
+}
+
+ArdMacMicSink *ard_mac_mic_create(int sample_rate, int channels) {
+    if (sample_rate < 8000 || sample_rate > 96000) sample_rate = 48000;
+    if (channels < 1 || channels > 2) channels = 1;
+
+    AudioDeviceID micDev = ard_mac_find_mic_device();
+    if (micDev == kAudioObjectUnknown) {
+        NSLog(@"[ard-mac] 'ARD Tablet Mic' HAL driver not installed yet. Click Menu Bar -> 'Install / Enable Virtual Mic…' (or install via .pkg).");
+        return NULL;
+    }
+
+    ArdMacMicSink *m = (ArdMacMicSink *)calloc(1, sizeof(ArdMacMicSink));
+    if (!m) return NULL;
+    pthread_mutex_init(&m->mu, NULL);
+    atomic_store(&m->stopping, 0);
+
+    AudioStreamBasicDescription fmt;
+    memset(&fmt, 0, sizeof(fmt));
+    fmt.mSampleRate       = (Float64)sample_rate;
+    fmt.mFormatID         = kAudioFormatLinearPCM;
+    fmt.mFormatFlags      = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
+    fmt.mBitsPerChannel   = 16;
+    fmt.mChannelsPerFrame = (UInt32)channels;
+    fmt.mBytesPerFrame    = (UInt32)(channels * 2);
+    fmt.mFramesPerPacket  = 1;
+    fmt.mBytesPerPacket   = fmt.mBytesPerFrame;
+
+    OSStatus st = AudioQueueNewOutput(&fmt, ard_mac_mic_aq_callback, m, NULL, NULL, 0, &m->queue);
+    if (st != noErr || !m->queue) {
+        NSLog(@"[ard-mac] AudioQueueNewOutput failed: %d", (int)st);
+        pthread_mutex_destroy(&m->mu);
+        free(m);
+        return NULL;
+    }
+
+    CFStringRef devUID = CFSTR("com.ard.host.mic.device");
+    st = AudioQueueSetProperty(m->queue, kAudioQueueProperty_CurrentDevice, &devUID, sizeof(devUID));
+    if (st != noErr) {
+        NSLog(@"[ard-mac] AudioQueueSetProperty(CurrentDevice) failed: %d", (int)st);
+        AudioQueueDispose(m->queue, true);
+        pthread_mutex_destroy(&m->mu);
+        free(m);
+        return NULL;
+    }
+
+    m->free_count = 0;
+    for (int i = 0; i < ARD_MAC_MIC_NUM_BUFS; i++) {
+        st = AudioQueueAllocateBuffer(m->queue, ARD_MAC_MIC_BUF_BYTES, &m->bufs[i]);
+        if (st != noErr || !m->bufs[i]) {
+            AudioQueueDispose(m->queue, true);
+            pthread_mutex_destroy(&m->mu);
+            free(m);
+            return NULL;
+        }
+        m->free_stack[m->free_count++] = i;
+    }
+
+    st = AudioQueueStart(m->queue, NULL);
+    if (st != noErr) {
+        NSLog(@"[ard-mac] AudioQueueStart failed: %d", (int)st);
+        AudioQueueDispose(m->queue, true);
+        pthread_mutex_destroy(&m->mu);
+        free(m);
+        return NULL;
+    }
+
+    AudioDeviceID prev = ard_mac_get_default_input_device();
+    if (prev != kAudioObjectUnknown && prev != micDev) {
+        m->prev_default_input = prev;
+    } else {
+        m->prev_default_input = kAudioObjectUnknown;
+    }
+    ard_mac_set_default_input_device(micDev);
+    return m;
+}
+
+int ard_mac_mic_push_pcm16(ArdMacMicSink *m, const uint8_t *data, int len) {
+    if (!m || !m->queue || !data || len <= 0 || atomic_load(&m->stopping)) return -1;
+    if (len > ARD_MAC_MIC_BUF_BYTES) len = ARD_MAC_MIC_BUF_BYTES;
+
+    int idx = -1;
+    pthread_mutex_lock(&m->mu);
+    if (m->free_count > 0) {
+        idx = m->free_stack[--m->free_count];
+    }
+    pthread_mutex_unlock(&m->mu);
+    if (idx < 0) {
+        /* Drop packet on overrun to keep mic latency minimal */
+        return 0;
+    }
+
+    AudioQueueBufferRef buf = m->bufs[idx];
+    memcpy(buf->mAudioData, data, (size_t)len);
+    buf->mAudioDataByteSize = (UInt32)len;
+    OSStatus st = AudioQueueEnqueueBuffer(m->queue, buf, 0, NULL);
+    if (st != noErr) {
+        pthread_mutex_lock(&m->mu);
+        if (m->free_count < ARD_MAC_MIC_NUM_BUFS) {
+            m->free_stack[m->free_count++] = idx;
+        }
+        pthread_mutex_unlock(&m->mu);
+        return -1;
+    }
+    return 1;
+}
+
+void ard_mac_mic_destroy(ArdMacMicSink *m) {
+    if (!m) return;
+    atomic_store(&m->stopping, 1);
+    if (m->queue) {
+        AudioQueueStop(m->queue, true);
+        AudioQueueDispose(m->queue, true);
+        m->queue = NULL;
+    }
+    if (m->prev_default_input != kAudioObjectUnknown) {
+        ard_mac_set_default_input_device(m->prev_default_input);
+        m->prev_default_input = kAudioObjectUnknown;
+    }
+    pthread_mutex_destroy(&m->mu);
+    free(m);
 }

@@ -56,6 +56,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
     private lateinit var decoder: VideoDecoder
     private lateinit var audioPlayer: AudioPlayer
     private lateinit var cameraStreamer: CameraStreamer
+    private lateinit var micStreamer: MicStreamer
     private lateinit var touchHandler: TouchInputHandler
 
     private var activeProfile by mutableStateOf(ConnectionProfile())
@@ -68,6 +69,8 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
     private var hudBarHidden by mutableStateOf(false)
     private var cameraActive by mutableStateOf(false)
     private var cameraStatus by mutableStateOf("Off")
+    private var micActive by mutableStateOf(false)
+    private var micStatus by mutableStateOf("Off")
     private var profileMenuOpen by mutableStateOf(false)
 
     private val cameraPermLauncher = registerForActivityResult(
@@ -77,6 +80,16 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
             startFrontCamera()
         } else {
             cameraStatus = "Permission denied"
+        }
+    }
+
+    private val micPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            micStreamer.start()
+        } else {
+            micStatus = "Permission denied"
         }
     }
 
@@ -121,6 +134,12 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
             mainHandler.post {
                 cameraActive = active
                 cameraStatus = status
+            }
+        }
+        micStreamer = MicStreamer { active, status ->
+            mainHandler.post {
+                micActive = active
+                micStatus = status
             }
         }
         touchHandler = TouchInputHandler(
@@ -441,6 +460,18 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
         }
     }
 
+    private fun toggleMic() {
+        if (micStreamer.isRunning) {
+            micStreamer.stop()
+            return
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            micStreamer.start()
+        } else {
+            micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         enterImmersiveMode()
@@ -550,6 +581,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
 
     override fun onDisconnected(reason: String) {
         cameraStreamer.stop()
+        micStreamer.stop()
         mainHandler.post {
             isConnected = false
             connectionStatus = reason
@@ -560,6 +592,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
     override fun onDestroy() {
         resizeDebounce?.let { mainHandler.removeCallbacks(it) }
         cameraStreamer.stop()
+        micStreamer.stop()
         ArdCore.nativeStopSession()
         audioPlayer.release()
         decoder.release()
@@ -838,7 +871,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
                                 )
                             }
 
-                            // Action row 2: Audio mode, Front Webcam
+                            // Action row 2: Audio mode, Front Webcam, Tablet Mic
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -848,8 +881,8 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
                                     icon = if (activeProfile.audioMode == "off") ArdIcons.VolumeOff else ArdIcons.SurroundSound,
                                     label = when (activeProfile.audioMode) {
                                         "off" -> "Muted"
-                                        "surround51" -> "5.1 Audio"
-                                        "surround71" -> "7.1 Audio"
+                                        "surround51" -> "5.1"
+                                        "surround71" -> "7.1"
                                         else -> "Stereo"
                                     },
                                     active = activeProfile.audioMode != "off",
@@ -858,9 +891,16 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
                                 HudChip(
                                     modifier = Modifier.weight(1f),
                                     icon = if (cameraActive) ArdIcons.Videocam else ArdIcons.VideocamOff,
-                                    label = if (cameraActive) "Cam On" else "Webcam",
+                                    label = if (cameraActive) "Cam On" else "Cam",
                                     active = cameraActive,
                                     onClick = { toggleCamera() },
+                                )
+                                HudChip(
+                                    modifier = Modifier.weight(1f),
+                                    icon = if (micActive) ArdIcons.Mic else ArdIcons.MicOff,
+                                    label = if (micActive) "Mic On" else "Mic",
+                                    active = micActive,
+                                    onClick = { toggleMic() },
                                 )
                             }
 
