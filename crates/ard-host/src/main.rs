@@ -104,6 +104,12 @@ fn resolve_adb_binary() -> std::path::PathBuf {
             candidates.push(dir.join("../Resources/platform-tools/adb"));
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        // On Linux, prefer distro-packaged /usr/bin/adb (matches system udev/libusb & other services)
+        candidates.push(std::path::PathBuf::from("/usr/bin/adb"));
+        candidates.push(std::path::PathBuf::from("/usr/local/bin/adb"));
+    }
     if let Ok(home) = std::env::var("HOME") {
         let h = std::path::PathBuf::from(home);
         candidates.push(h.join("Library/Android/sdk/platform-tools/adb"));
