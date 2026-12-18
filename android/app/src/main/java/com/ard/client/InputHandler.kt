@@ -15,7 +15,27 @@ object LinuxButtons {
 class TouchInputHandler(
     private val getTouchMode: () -> String,
     private val mapToNormalized: (Float, Float) -> Pair<Float, Float>?,
+    private val onDragArmed: () -> Unit = {},
+    private val onToggleHud: () -> Unit = {},
 ) {
+    private enum class DirectGesture {
+        IDLE,
+        PENDING,        // Finger down, deciding between tap / 1-finger scroll / hold-to-drag
+        SCROLL_1F,      // Immediate 1-finger swipe -> natural scroll (+ momentum fling)
+        DRAG_HOLD,      // Held still for 260ms -> left button held for text select / drag
+        TWO_FINGER,     // 2-finger scroll or 2-finger tap (right click)
+        THREE_FINGER,   // 3-finger tap -> toggle/show FPS HUD bar
+    }
+
+    companion object {
+        private const val HOLD_DRAG_MS = 260L
+        private const val MOVE_SLOP_PX = 14.0
+        private const val SCROLL_GAIN_1F = 0.28f
+        private const val SCROLL_GAIN_2F = 0.28f
+        private const val FLING_DECAY = 0.89f
+        private const val FLING_INTERVAL_MS = 16L
+    }
+
     private val handler = Handler(Looper.getMainLooper())
     private var downX = 0f
     private var downY = 0f
@@ -23,22 +43,56 @@ class TouchInputHandler(
     private var lastY = 0f
     private var downTime = 0L
     private var moved = false
+    private var directState = DirectGesture.IDLE
     private var twoFingerActive = false
     private var twoFingerMoved = false
+    private var threeFingerActive = false
     private var lastScrollY = 0f
     private var lastScrollX = 0f
     private var leftButtonDown = false
-    private var longPressTriggered = false
 
-    private val longPressRunnable = Runnable {
-        if (!moved && !twoFingerActive && getTouchMode() == "direct") {
-            longPressTriggered = true
-            if (leftButtonDown) {
-                ArdCore.nativePointerBtn(LinuxButtons.BTN_LEFT, false)
-                leftButtonDown = false
+    // Smooth inertia fling for 1-finger fast scroll
+    private var velScrollX = 0f
+    private var velScrollY = 0f
+    private var lastMoveTimeMs = 0L
+
+    private val flingRunnable = object : Runnable {
+        override fun run() {
+            if (hypot(velScrollX.toDouble(), velScrollY.toDouble()) < 0.35) {
+                velScrollX = 0f
+                velScrollY = 0f
+                return
             }
-            ArdCore.nativePointerBtn(LinuxButtons.BTN_RIGHT, true)
-            ArdCore.nativePointerBtn(LinuxButtons.BTN_RIGHT, false)
+            ArdCore.nativePointerScroll(velScrollX, velScrollY)
+            velScrollX *= FLING_DECAY
+            velScrollY *= FLING_DECAY
+            handler.postDelayed(this, FLING_INTERVAL_MS)
+        }
+    }
+
+    private fun stopFling() {
+        handler.removeCallbacks(flingRunnable)
+        velScrollX = 0f
+        velScrollY = 0f
+    }
+
+    private val holdDragRunnable = Runnable {
+        if (directState == DirectGesture.PENDING && !moved && getTouchMode() == "direct") {
+            directState = DirectGesture.DRAG_HOLD
+            mapToNormalized(lastX, lastY)?.let { (nx, ny) ->
+                ArdCore.nativePointerAbs(nx, ny)
+                ArdCore.nativePointerBtn(LinuxButtons.BTN_LEFT, true)
+                leftButtonDown = true
+                onDragArmed()
+            }
+        }
+    }
+
+    private val trackpadHoldDragRunnable = Runnable {
+        if (!moved && !twoFingerActive && !threeFingerActive && !leftButtonDown && getTouchMode() == "trackpad") {
+            ArdCore.nativePointerBtn(LinuxButtons.BTN_LEFT, true)
+            leftButtonDown = true
+            onDragArmed()
         }
     }
 
@@ -54,33 +108,39 @@ class TouchInputHandler(
     private fun handleDirectTouch(ev: MotionEvent): Boolean {
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                handler.removeCallbacks(longPressRunnable)
+                stopFling()
+                handler.removeCallbacks(holdDragRunnable)
                 downX = ev.x
                 downY = ev.y
                 lastX = ev.x
                 lastY = ev.y
                 downTime = System.currentTimeMillis()
+                lastMoveTimeMs = downTime
                 moved = false
-                twoFingerActive = false
                 twoFingerMoved = false
-                longPressTriggered = false
+                directState = DirectGesture.PENDING
 
+                // Position cursor immediately without pressing BTN_LEFT yet:
+                // - Fast swipe -> 1-finger scroll (no accidental text highlight!)
+                // - Quick tap  -> clean Left Click on ACTION_UP
+                // - Hold 260ms -> haptic tick + BTN_LEFT down for drag / text select
                 mapToNormalized(ev.x, ev.y)?.let { (nx, ny) ->
                     ArdCore.nativePointerAbs(nx, ny)
-                    ArdCore.nativePointerBtn(LinuxButtons.BTN_LEFT, true)
-                    leftButtonDown = true
                 }
-                handler.postDelayed(longPressRunnable, 450)
+                handler.postDelayed(holdDragRunnable, HOLD_DRAG_MS)
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
-                if (ev.pointerCount == 2) {
-                    handler.removeCallbacks(longPressRunnable)
-                    if (leftButtonDown) {
-                        ArdCore.nativePointerBtn(LinuxButtons.BTN_LEFT, false)
-                        leftButtonDown = false
-                    }
-                    twoFingerActive = true
+                stopFling()
+                handler.removeCallbacks(holdDragRunnable)
+                if (leftButtonDown) {
+                    ArdCore.nativePointerBtn(LinuxButtons.BTN_LEFT, false)
+                    leftButtonDown = false
+                }
+                if (ev.pointerCount == 3) {
+                    directState = DirectGesture.THREE_FINGER
+                } else if (ev.pointerCount == 2 && directState != DirectGesture.THREE_FINGER) {
+                    directState = DirectGesture.TWO_FINGER
                     twoFingerMoved = false
                     lastScrollX = (ev.getX(0) + ev.getX(1)) * 0.5f
                     lastScrollY = (ev.getY(0) + ev.getY(1)) * 0.5f
@@ -88,46 +148,126 @@ class TouchInputHandler(
             }
 
             MotionEvent.ACTION_MOVE -> {
-                if (twoFingerActive && ev.pointerCount >= 2) {
-                    val cx = (ev.getX(0) + ev.getX(1)) * 0.5f
-                    val cy = (ev.getY(0) + ev.getY(1)) * 0.5f
-                    val dx = cx - lastScrollX
-                    val dy = cy - lastScrollY
-                    if (hypot(dx.toDouble(), dy.toDouble()) > 3.0) {
-                        twoFingerMoved = true
-                        // Natural scroll feel
-                        ArdCore.nativePointerScroll(-dx * 0.28f, -dy * 0.28f)
-                        lastScrollX = cx
-                        lastScrollY = cy
+                when (directState) {
+                    DirectGesture.TWO_FINGER -> {
+                        if (ev.pointerCount >= 2) {
+                            val cx = (ev.getX(0) + ev.getX(1)) * 0.5f
+                            val cy = (ev.getY(0) + ev.getY(1)) * 0.5f
+                            val dx = cx - lastScrollX
+                            val dy = cy - lastScrollY
+                            if (hypot(dx.toDouble(), dy.toDouble()) > 3.0) {
+                                twoFingerMoved = true
+                                ArdCore.nativePointerScroll(-dx * SCROLL_GAIN_2F, -dy * SCROLL_GAIN_2F)
+                                lastScrollX = cx
+                                lastScrollY = cy
+                            }
+                        }
                     }
-                } else if (!twoFingerActive && !longPressTriggered) {
-                    if (hypot((ev.x - downX).toDouble(), (ev.y - downY).toDouble()) > 14.0) {
-                        moved = true
-                        handler.removeCallbacks(longPressRunnable)
+
+                    DirectGesture.PENDING -> {
+                        val dist = hypot((ev.x - downX).toDouble(), (ev.y - downY).toDouble())
+                        if (dist > MOVE_SLOP_PX) {
+                            // Finger moved before hold timer -> enter 1-finger natural scroll!
+                            moved = true
+                            handler.removeCallbacks(holdDragRunnable)
+                            directState = DirectGesture.SCROLL_1F
+                            val dx = ev.x - lastX
+                            val dy = ev.y - lastY
+                            val sx = -dx * SCROLL_GAIN_1F
+                            val sy = -dy * SCROLL_GAIN_1F
+                            ArdCore.nativePointerScroll(sx, sy)
+                            velScrollX = sx
+                            velScrollY = sy
+                            lastX = ev.x
+                            lastY = ev.y
+                            lastMoveTimeMs = System.currentTimeMillis()
+                        }
                     }
-                    mapToNormalized(ev.x, ev.y)?.let { (nx, ny) ->
-                        ArdCore.nativePointerAbs(nx, ny)
+
+                    DirectGesture.SCROLL_1F -> {
+                        val dx = ev.x - lastX
+                        val dy = ev.y - lastY
+                        if (hypot(dx.toDouble(), dy.toDouble()) > 1.5) {
+                            val sx = -dx * SCROLL_GAIN_1F
+                            val sy = -dy * SCROLL_GAIN_1F
+                            ArdCore.nativePointerScroll(sx, sy)
+                            velScrollX = velScrollX * 0.55f + sx * 0.45f
+                            velScrollY = velScrollY * 0.55f + sy * 0.45f
+                            lastX = ev.x
+                            lastY = ev.y
+                            lastMoveTimeMs = System.currentTimeMillis()
+                        }
                     }
-                    lastX = ev.x
-                    lastY = ev.y
+
+                    DirectGesture.DRAG_HOLD -> {
+                        mapToNormalized(ev.x, ev.y)?.let { (nx, ny) ->
+                            ArdCore.nativePointerAbs(nx, ny)
+                        }
+                        lastX = ev.x
+                        lastY = ev.y
+                    }
+
+                    DirectGesture.THREE_FINGER, DirectGesture.IDLE -> Unit
                 }
             }
 
             MotionEvent.ACTION_POINTER_UP -> {
-                if (twoFingerActive && ev.pointerCount == 2 && !twoFingerMoved) {
+                if (directState == DirectGesture.THREE_FINGER && ev.pointerCount == 3) {
+                    onToggleHud()
+                } else if (directState == DirectGesture.TWO_FINGER && ev.pointerCount == 2 && !twoFingerMoved) {
                     // Two-finger tap -> right click
                     ArdCore.nativePointerBtn(LinuxButtons.BTN_RIGHT, true)
                     ArdCore.nativePointerBtn(LinuxButtons.BTN_RIGHT, false)
                 }
             }
 
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                handler.removeCallbacks(longPressRunnable)
+            MotionEvent.ACTION_UP -> {
+                handler.removeCallbacks(holdDragRunnable)
+                when (directState) {
+                    DirectGesture.PENDING -> {
+                        // Quick tap -> crisp Left Click at tapped point
+                        mapToNormalized(downX, downY)?.let { (nx, ny) ->
+                            ArdCore.nativePointerAbs(nx, ny)
+                            ArdCore.nativePointerBtn(LinuxButtons.BTN_LEFT, true)
+                            ArdCore.nativePointerBtn(LinuxButtons.BTN_LEFT, false)
+                        }
+                    }
+                    DirectGesture.SCROLL_1F -> {
+                        // Kick smooth inertia fling if finger was still moving fast at lift-off
+                        val sinceMove = System.currentTimeMillis() - lastMoveTimeMs
+                        if (sinceMove < 70L && hypot(velScrollX.toDouble(), velScrollY.toDouble()) > 1.6) {
+                            velScrollX = velScrollX.coerceIn(-22f, 22f)
+                            velScrollY = velScrollY.coerceIn(-22f, 22f)
+                            handler.postDelayed(flingRunnable, FLING_INTERVAL_MS)
+                        } else {
+                            velScrollX = 0f
+                            velScrollY = 0f
+                        }
+                    }
+                    DirectGesture.DRAG_HOLD -> {
+                        if (leftButtonDown) {
+                            ArdCore.nativePointerBtn(LinuxButtons.BTN_LEFT, false)
+                            leftButtonDown = false
+                        }
+                    }
+                    else -> {
+                        if (leftButtonDown) {
+                            ArdCore.nativePointerBtn(LinuxButtons.BTN_LEFT, false)
+                            leftButtonDown = false
+                        }
+                    }
+                }
+                directState = DirectGesture.IDLE
+            }
+
+            MotionEvent.ACTION_CANCEL -> {
+                stopFling()
+                handler.removeCallbacks(holdDragRunnable)
                 if (leftButtonDown) {
                     ArdCore.nativePointerBtn(LinuxButtons.BTN_LEFT, false)
                     leftButtonDown = false
                 }
-                twoFingerActive = false
+                directState = DirectGesture.IDLE
             }
         }
         return true
@@ -137,6 +277,7 @@ class TouchInputHandler(
         val gain = 1.35f
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                handler.removeCallbacks(trackpadHoldDragRunnable)
                 downX = ev.x
                 downY = ev.y
                 lastX = ev.x
@@ -145,10 +286,20 @@ class TouchInputHandler(
                 moved = false
                 twoFingerActive = false
                 twoFingerMoved = false
+                threeFingerActive = false
+                handler.postDelayed(trackpadHoldDragRunnable, 300L)
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
-                if (ev.pointerCount == 2) {
+                handler.removeCallbacks(trackpadHoldDragRunnable)
+                if (leftButtonDown) {
+                    ArdCore.nativePointerBtn(LinuxButtons.BTN_LEFT, false)
+                    leftButtonDown = false
+                }
+                if (ev.pointerCount == 3) {
+                    threeFingerActive = true
+                    twoFingerActive = false
+                } else if (ev.pointerCount == 2 && !threeFingerActive) {
                     twoFingerActive = true
                     twoFingerMoved = false
                     lastScrollX = (ev.getX(0) + ev.getX(1)) * 0.5f
@@ -157,6 +308,7 @@ class TouchInputHandler(
             }
 
             MotionEvent.ACTION_MOVE -> {
+                if (threeFingerActive) return true
                 if (twoFingerActive && ev.pointerCount >= 2) {
                     val cx = (ev.getX(0) + ev.getX(1)) * 0.5f
                     val cy = (ev.getY(0) + ev.getY(1)) * 0.5f
@@ -173,6 +325,7 @@ class TouchInputHandler(
                     val dy = ev.y - lastY
                     if (hypot((ev.x - downX).toDouble(), (ev.y - downY).toDouble()) > 10.0) {
                         moved = true
+                        handler.removeCallbacks(trackpadHoldDragRunnable)
                     }
                     if (dx != 0f || dy != 0f) {
                         ArdCore.nativePointerRel(dx * gain, dy * gain)
@@ -183,22 +336,35 @@ class TouchInputHandler(
             }
 
             MotionEvent.ACTION_POINTER_UP -> {
-                if (twoFingerActive && ev.pointerCount == 2 && !twoFingerMoved) {
+                if (threeFingerActive && ev.pointerCount == 3) {
+                    onToggleHud()
+                } else if (twoFingerActive && ev.pointerCount == 2 && !twoFingerMoved) {
                     ArdCore.nativePointerBtn(LinuxButtons.BTN_RIGHT, true)
                     ArdCore.nativePointerBtn(LinuxButtons.BTN_RIGHT, false)
                 }
             }
 
             MotionEvent.ACTION_UP -> {
-                if (!twoFingerActive && !moved && (System.currentTimeMillis() - downTime) < 260) {
+                handler.removeCallbacks(trackpadHoldDragRunnable)
+                if (leftButtonDown) {
+                    ArdCore.nativePointerBtn(LinuxButtons.BTN_LEFT, false)
+                    leftButtonDown = false
+                } else if (!twoFingerActive && !threeFingerActive && !moved && (System.currentTimeMillis() - downTime) < 260) {
                     ArdCore.nativePointerBtn(LinuxButtons.BTN_LEFT, true)
                     ArdCore.nativePointerBtn(LinuxButtons.BTN_LEFT, false)
                 }
                 twoFingerActive = false
+                threeFingerActive = false
             }
 
             MotionEvent.ACTION_CANCEL -> {
+                handler.removeCallbacks(trackpadHoldDragRunnable)
+                if (leftButtonDown) {
+                    ArdCore.nativePointerBtn(LinuxButtons.BTN_LEFT, false)
+                    leftButtonDown = false
+                }
                 twoFingerActive = false
+                threeFingerActive = false
             }
         }
         return true

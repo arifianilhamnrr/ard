@@ -60,7 +60,16 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
     private var isConnected by mutableStateOf(false)
     private var errorBanner by mutableStateOf<String?>(null)
     private var hudExpanded by mutableStateOf(false)
+    private var hudBarHidden by mutableStateOf(false)
     private var profileMenuOpen by mutableStateOf(false)
+
+    private fun setHudBarHiddenPersisted(hidden: Boolean) {
+        hudBarHidden = hidden
+        getSharedPreferences("ard_hud_prefs", MODE_PRIVATE)
+            .edit()
+            .putBoolean("hide_fps_bar", hidden)
+            .apply()
+    }
 
     private var streamW = 0
     private var streamH = 0
@@ -86,6 +95,9 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
         applyRefreshRate(activeProfile.fps)
         applyOrientationLock(activeProfile.orientationMode)
 
+        hudBarHidden = getSharedPreferences("ard_hud_prefs", MODE_PRIVATE)
+            .getBoolean("hide_fps_bar", false)
+
         decoder = VideoDecoder(onNeedKeyframe = { ArdCore.nativeRequestKeyframe() })
         audioPlayer = AudioPlayer()
         touchHandler = TouchInputHandler(
@@ -95,7 +107,19 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
                 val sh = surfaceView.height.toFloat()
                 if (sw <= 1f || sh <= 1f) null
                 else Pair((x / sw).coerceIn(0f, 1f), (y / sh).coerceIn(0f, 1f))
-            }
+            },
+            onDragArmed = {
+                surfaceView.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+            },
+            onToggleHud = {
+                if (hudBarHidden) {
+                    setHudBarHiddenPersisted(false)
+                    hudExpanded = false
+                } else {
+                    setHudBarHiddenPersisted(true)
+                    hudExpanded = false
+                }
+            },
         )
 
         rootContainer = FrameLayout(this).apply {
@@ -563,77 +587,98 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
                 }
             }
 
-            // Top-right sleek Frosted Liquid Glass FPS capsule + expandable control sheet
+            // Top-right sleek Frosted Liquid Glass FPS capsule (hideable!) + expandable control sheet
             Column(
                 modifier = Modifier.align(Alignment.TopEnd),
                 horizontalAlignment = Alignment.End,
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                LiquidGlassSurface(
-                    cornerRadius = 999.dp,
-                    material = GlassMaterialMode.FROSTED,
-                    modifier = Modifier
-                        .height(30.dp)
-                        .clickable { hudExpanded = !hudExpanded },
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                if (hudBarHidden && !hudExpanded) {
+                    // Whisper-subtle edge pull handle to restore FPS bar (or 3-finger tap anywhere)
+                    Box(
+                        modifier = Modifier
+                            .size(width = 44.dp, height = 24.dp)
+                            .clickable {
+                                setHudBarHiddenPersisted(false)
+                                hudExpanded = true
+                            },
+                        contentAlignment = Alignment.TopEnd,
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(6.dp)
+                                .padding(top = 2.dp, end = 2.dp)
+                                .size(width = 24.dp, height = 3.5.dp)
                                 .clip(RoundedCornerShape(99.dp))
-                                .background(if (isConnected) glass.statusOnline else glass.statusWarm)
+                                .background(Color.White.copy(alpha = 0.24f))
                         )
-                        val displayTemp = if (stats.cpuTempC > 1f) stats.cpuTempC else stats.gpuTempC
-                        val tempColor = when {
-                            displayTemp >= 75f -> glass.statusDanger
-                            displayTemp >= 65f -> glass.statusWarm
-                            else -> glass.statusOnline
-                        }
-                        if (isConnected) {
-                            Text(
-                                text = "${stats.fps} fps",
-                                color = glass.textPrimary,
-                                fontSize = 10.5.sp,
-                                fontFamily = GeistMonoFontFamily,
+                    }
+                } else {
+                    LiquidGlassSurface(
+                        cornerRadius = 999.dp,
+                        material = GlassMaterialMode.FROSTED,
+                        modifier = Modifier
+                            .height(30.dp)
+                            .clickable { hudExpanded = !hudExpanded },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(RoundedCornerShape(99.dp))
+                                    .background(if (isConnected) glass.statusOnline else glass.statusWarm)
                             )
-                            if (displayTemp > 1f) {
+                            val displayTemp = if (stats.cpuTempC > 1f) stats.cpuTempC else stats.gpuTempC
+                            val tempColor = when {
+                                displayTemp >= 75f -> glass.statusDanger
+                                displayTemp >= 65f -> glass.statusWarm
+                                else -> glass.statusOnline
+                            }
+                            if (isConnected) {
                                 Text(
-                                    text = "·",
-                                    color = glass.textMuted,
+                                    text = "${stats.fps} fps",
+                                    color = glass.textPrimary,
                                     fontSize = 10.5.sp,
+                                    fontFamily = GeistMonoFontFamily,
                                 )
+                                if (displayTemp > 1f) {
+                                    Text(
+                                        text = "·",
+                                        color = glass.textMuted,
+                                        fontSize = 10.5.sp,
+                                    )
+                                    Text(
+                                        text = "${displayTemp.toInt()}°C",
+                                        color = tempColor,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontFamily = GeistMonoFontFamily,
+                                    )
+                                }
                                 Text(
-                                    text = "${displayTemp.toInt()}°C",
-                                    color = tempColor,
+                                    text = "· ${stats.rttMs} ms",
+                                    color = glass.textSecondary,
                                     fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
+                                    fontFamily = GeistMonoFontFamily,
+                                )
+                            } else {
+                                Text(
+                                    text = "ARD",
+                                    color = glass.textPrimary,
+                                    fontSize = 10.5.sp,
                                     fontFamily = GeistMonoFontFamily,
                                 )
                             }
-                            Text(
-                                text = "· ${stats.rttMs} ms",
-                                color = glass.textSecondary,
-                                fontSize = 10.5.sp,
-                                fontFamily = GeistMonoFontFamily,
-                            )
-                        } else {
-                            Text(
-                                text = "ARD",
-                                color = glass.textPrimary,
-                                fontSize = 10.5.sp,
-                                fontFamily = GeistMonoFontFamily,
+                            Icon(
+                                imageVector = if (hudExpanded) ArdIcons.ExpandLess else ArdIcons.Tune,
+                                contentDescription = "Controls",
+                                tint = glass.textSecondary,
+                                modifier = Modifier.size(13.dp),
                             )
                         }
-                        Icon(
-                            imageVector = if (hudExpanded) ArdIcons.ExpandLess else ArdIcons.Tune,
-                            contentDescription = "Controls",
-                            tint = glass.textSecondary,
-                            modifier = Modifier.size(13.dp),
-                        )
                     }
                 }
 
@@ -648,34 +693,69 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             val mbps = stats.bitrateKbps / 1000f
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = activeProfile.name,
-                                    color = glass.textPrimary,
-                                    style = MaterialTheme.typography.titleMedium,
-                                )
-                                Text(
-                                    text = "${stats.width}×${stats.height} · ${stats.codec.uppercase()} · ${"%.1f".format(mbps)} Mbps",
-                                    color = glass.textSecondary,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontFamily = GeistMonoFontFamily,
-                                )
-                                if (stats.cpuTempC > 1f || stats.gpuTempC > 1f) {
-                                    val thermalParts = buildList {
-                                        if (stats.cpuTempC > 1f) add("CPU ${"%.0f".format(stats.cpuTempC)}°C")
-                                        if (stats.gpuTempC > 1f) add("GPU ${"%.0f".format(stats.gpuTempC)}°C")
-                                        if (stats.powerW > 0.1f) add("${"%.0f".format(stats.powerW)}W")
-                                        if (stats.gpuBusyPct > 0) add("Load ${stats.gpuBusyPct}%")
-                                    }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.Top,
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
                                     Text(
-                                        text = thermalParts.joinToString(" · "),
-                                        color = if (stats.cpuTempC >= 75f) glass.statusDanger
-                                        else if (stats.cpuTempC >= 65f) glass.statusWarm
-                                        else glass.statusOnline,
+                                        text = activeProfile.name,
+                                        color = glass.textPrimary,
+                                        style = MaterialTheme.typography.titleMedium,
+                                    )
+                                    Text(
+                                        text = "${stats.width}×${stats.height} · ${stats.codec.uppercase()} · ${"%.1f".format(mbps)} Mbps",
+                                        color = glass.textSecondary,
                                         style = MaterialTheme.typography.labelSmall,
                                         fontFamily = GeistMonoFontFamily,
                                     )
                                 }
+                                Row(
+                                    modifier = Modifier
+                                        .height(26.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(glass.glassSubtle)
+                                        .border(0.7.dp, glass.hairline.copy(alpha = 0.4f), RoundedCornerShape(999.dp))
+                                        .clickable {
+                                            setHudBarHiddenPersisted(true)
+                                            hudExpanded = false
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(
+                                        ArdIcons.VisibilityOff,
+                                        contentDescription = "Hide FPS bar",
+                                        tint = glass.textSecondary,
+                                        modifier = Modifier.size(12.dp),
+                                    )
+                                    Text(
+                                        text = "Hide",
+                                        color = glass.textSecondary,
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
+                            }
+                            if (stats.cpuTempC > 1f || stats.gpuTempC > 1f) {
+                                val thermalParts = buildList {
+                                    if (stats.cpuTempC > 1f) add("CPU ${"%.0f".format(stats.cpuTempC)}°C")
+                                    if (stats.gpuTempC > 1f) add("GPU ${"%.0f".format(stats.gpuTempC)}°C")
+                                    if (stats.powerW > 0.1f) add("${"%.0f".format(stats.powerW)}W")
+                                    if (stats.gpuBusyPct > 0) add("Load ${stats.gpuBusyPct}%")
+                                }
+                                Text(
+                                    text = thermalParts.joinToString(" · "),
+                                    color = if (stats.cpuTempC >= 75f) glass.statusDanger
+                                    else if (stats.cpuTempC >= 65f) glass.statusWarm
+                                    else glass.statusOnline,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = GeistMonoFontFamily,
+                                )
                             }
 
                             HorizontalDivider(color = glass.divider)
