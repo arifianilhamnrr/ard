@@ -20,6 +20,7 @@
 #include <pthread.h>
 #include <unistd.h>
 #include <math.h>
+#include <dlfcn.h>
 
 typedef void (*ArdMacFrameCallback)(
     void *user_data,
@@ -993,12 +994,40 @@ void ard_mac_restore_audio_mute(void) {
 #define ARD_MAC_AUDIO_FRAME_SAMPLES 480 /* 10ms @ 48kHz */
 #define ARD_MAC_AUDIO_CHANNELS 2
 
+/* Runtime-loaded macOS 14.2+ CoreAudio Process Tap (same native API Sunshine uses).
+ * Avoids @available / ___isPlatformVersionAtLeast link issues when targeting macOS 13.0. */
+typedef OSStatus (*ArdAudioCreateTapFn)(id description, AudioObjectID *outTapID);
+typedef OSStatus (*ArdAudioDestroyTapFn)(AudioObjectID tapID);
+
+@interface ArdCATapDescriptionProxy : NSObject
+- (instancetype)initStereoGlobalTapButExcludeProcesses:(NSArray<NSNumber *> *)processes;
+@property (atomic, copy) NSString *name;
+@property (atomic, readwrite, getter=isPrivate, setter=setPrivate:) BOOL privateTap;
+@property (atomic, readwrite) NSInteger muteBehavior;
+@end
+
 @class ArdScAudioDelegate;
 
 typedef struct ArdMacAudio {
+    /* Primary (macOS 14.2+): Native CoreAudio Process Tap + Private Aggregate Device */
+    int using_tap;
+    AudioObjectID tap_id;
+    AudioObjectID agg_dev;
+    AudioDeviceIOProcID io_proc_id;
+    AudioStreamBasicDescription tap_asbd;
+    int target_sample_rate;
+    double resample_pos;
+    float prev_l;
+    float prev_r;
+    int has_prev;
+    _Atomic uint64_t tap_callbacks;
+    _Atomic int logged_audio_flow;
+
+    /* Fallback (macOS 13.x): ScreenCaptureKit audio */
     SCStream *sc_stream;
     ArdScAudioDelegate *delegate;
     dispatch_queue_t audio_queue;
+
     ArdMacAudioCallback callback;
     void *user_data;
     _Atomic int stopping;
@@ -1030,6 +1059,297 @@ static void ard_mac_audio_push_frame(ArdMacAudio *a, int16_t l, int16_t r, uint6
         }
         a->accum_frames = 0;
     }
+}
+
+static void ard_mac_audio_push_resampled(ArdMacAudio *a, float l, float r, double src_rate, uint64_t pts_us) {
+    double dst_rate = (a->target_sample_rate > 0) ? (double)a->target_sample_rate : 48000.0;
+    if (src_rate <= 1000.0 || fabs(src_rate - dst_rate) < 1.0) {
+        ard_mac_audio_push_frame(a, float_to_s16(l), float_to_s16(r), pts_us);
+        return;
+    }
+    if (!a->has_prev) {
+        a->prev_l = l;
+        a->prev_r = r;
+        a->has_prev = 1;
+        a->resample_pos = 0.0;
+        return;
+    }
+    double step = src_rate / dst_rate;
+    while (a->resample_pos < 1.0) {
+        float frac = (float)a->resample_pos;
+        float ol = a->prev_l + (l - a->prev_l) * frac;
+        float or_ = a->prev_r + (r - a->prev_r) * frac;
+        ard_mac_audio_push_frame(a, float_to_s16(ol), float_to_s16(or_), pts_us);
+        a->resample_pos += step;
+    }
+    a->resample_pos -= 1.0;
+    a->prev_l = l;
+    a->prev_r = r;
+}
+
+static OSStatus ard_mac_tap_ioproc(
+    AudioObjectID inDevice,
+    const AudioTimeStamp *inNow,
+    const AudioBufferList *inInputData,
+    const AudioTimeStamp *inInputTime,
+    AudioBufferList *outOutputData,
+    const AudioTimeStamp *inOutputTime,
+    void *inClientData
+) {
+    (void)inDevice;
+    (void)inNow;
+    (void)outOutputData;
+    (void)inOutputTime;
+
+    ArdMacAudio *a = (ArdMacAudio *)inClientData;
+    if (!a || atomic_load(&a->stopping) || !inInputData || inInputData->mNumberBuffers == 0) {
+        return noErr;
+    }
+
+    uint64_t pts_us = (inInputTime && (inInputTime->mFlags & kAudioTimeStampHostTimeValid))
+        ? (inInputTime->mHostTime / 1000ULL)
+        : 0ULL;
+
+    const AudioStreamBasicDescription *asbd = &a->tap_asbd;
+    double src_rate = asbd->mSampleRate > 0.0 ? asbd->mSampleRate : 48000.0;
+    int is_float = (asbd->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+    int is_non_interleaved = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+    float peak = 0.0f;
+
+    if (is_float && is_non_interleaved && inInputData->mNumberBuffers >= 1) {
+        const float *left = (const float *)inInputData->mBuffers[0].mData;
+        const float *right = (inInputData->mNumberBuffers >= 2 && inInputData->mBuffers[1].mData)
+            ? (const float *)inInputData->mBuffers[1].mData
+            : left;
+        int frames = (int)(inInputData->mBuffers[0].mDataByteSize / sizeof(float));
+        if (left) {
+            for (int i = 0; i < frames; i++) {
+                float fl = left[i];
+                float fr = right[i];
+                float mag = fabsf(fl) > fabsf(fr) ? fabsf(fl) : fabsf(fr);
+                if (mag > peak) peak = mag;
+                ard_mac_audio_push_resampled(a, fl, fr, src_rate, pts_us);
+            }
+        }
+    } else if (is_float && !is_non_interleaved && inInputData->mBuffers[0].mData) {
+        const float *src = (const float *)inInputData->mBuffers[0].mData;
+        UInt32 ch = inInputData->mBuffers[0].mNumberChannels;
+        if (ch == 0) ch = asbd->mChannelsPerFrame > 0 ? asbd->mChannelsPerFrame : 2;
+        int frames = (int)(inInputData->mBuffers[0].mDataByteSize / (sizeof(float) * ch));
+        for (int i = 0; i < frames; i++) {
+            float fl = src[i * ch];
+            float fr = (ch >= 2) ? src[i * ch + 1] : fl;
+            float mag = fabsf(fl) > fabsf(fr) ? fabsf(fl) : fabsf(fr);
+            if (mag > peak) peak = mag;
+            ard_mac_audio_push_resampled(a, fl, fr, src_rate, pts_us);
+        }
+    } else if (!is_float && asbd->mBitsPerChannel == 16 && inInputData->mBuffers[0].mData) {
+        const int16_t *src = (const int16_t *)inInputData->mBuffers[0].mData;
+        UInt32 ch = inInputData->mBuffers[0].mNumberChannels;
+        if (ch == 0) ch = asbd->mChannelsPerFrame > 0 ? asbd->mChannelsPerFrame : 2;
+        int frames = (int)(inInputData->mBuffers[0].mDataByteSize / (sizeof(int16_t) * ch));
+        for (int i = 0; i < frames; i++) {
+            float fl = (float)src[i * ch] / 32767.0f;
+            float fr = (ch >= 2) ? ((float)src[i * ch + 1] / 32767.0f) : fl;
+            float mag = fabsf(fl) > fabsf(fr) ? fabsf(fl) : fabsf(fr);
+            if (mag > peak) peak = mag;
+            ard_mac_audio_push_resampled(a, fl, fr, src_rate, pts_us);
+        }
+    }
+
+    atomic_fetch_add(&a->tap_callbacks, 1);
+    if (peak > 0.0005f && atomic_exchange(&a->logged_audio_flow, 1) == 0) {
+        NSLog(@"[ard-mac] CoreAudio system audio tap streaming non-silent audio (src=%.0fHz -> %dHz, peak=%.3f)",
+              src_rate, a->target_sample_rate, peak);
+    }
+
+    return noErr;
+}
+
+static NSString *ard_mac_default_output_uid(void) {
+    AudioObjectPropertyAddress devAddr = {
+        kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    AudioObjectID dev = kAudioObjectUnknown;
+    UInt32 sz = sizeof(dev);
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &devAddr, 0, NULL, &sz, &dev) != noErr ||
+        dev == kAudioObjectUnknown) {
+        return nil;
+    }
+    AudioObjectPropertyAddress uidAddr = {
+        kAudioDevicePropertyDeviceUID,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    CFStringRef uid = NULL;
+    UInt32 uidSz = sizeof(uid);
+    if (AudioObjectGetPropertyData(dev, &uidAddr, 0, NULL, &uidSz, &uid) != noErr || !uid) {
+        return nil;
+    }
+    return CFBridgingRelease(uid);
+}
+
+static ArdMacAudio *ard_mac_audio_create_tap(
+    int sample_rate,
+    int mute_host,
+    ArdMacAudioCallback cb,
+    void *user_data
+) {
+    NSOperatingSystemVersion v14_2 = { 14, 2, 0 };
+    if (![[NSProcessInfo processInfo] isOperatingSystemAtLeastVersion:v14_2]) {
+        return NULL;
+    }
+
+    ArdAudioCreateTapFn createTap = (ArdAudioCreateTapFn)dlsym(RTLD_DEFAULT, "AudioHardwareCreateProcessTap");
+    ArdAudioDestroyTapFn destroyTap = (ArdAudioDestroyTapFn)dlsym(RTLD_DEFAULT, "AudioHardwareDestroyProcessTap");
+    Class tapDescCls = NSClassFromString(@"CATapDescription");
+    if (!createTap || !destroyTap || !tapDescCls) {
+        return NULL;
+    }
+
+    ArdCATapDescriptionProxy *tapDesc =
+        [(ArdCATapDescriptionProxy *)[tapDescCls alloc] initStereoGlobalTapButExcludeProcesses:@[]];
+    if (!tapDesc) {
+        return NULL;
+    }
+    tapDesc.name = @"ARD System Audio Tap";
+    tapDesc.privateTap = YES;
+    /* CATapMutedWhenTapped (2) mutes Mac speakers cleanly in CoreAudio while tap receives full audio */
+    tapDesc.muteBehavior = mute_host ? 2 : 0;
+
+    AudioObjectID tap_id = kAudioObjectUnknown;
+    OSStatus st = createTap(tapDesc, &tap_id);
+    if (st != noErr || tap_id == kAudioObjectUnknown) {
+        NSLog(@"[ard-mac] AudioHardwareCreateProcessTap failed (status=%d); falling back to ScreenCaptureKit", (int)st);
+        return NULL;
+    }
+
+    /* Read tap UID & stream format */
+    AudioObjectPropertyAddress uidAddr = {
+        (AudioObjectPropertySelector)'tuid', /* kAudioTapPropertyUID */
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    CFStringRef tapUIDRef = NULL;
+    UInt32 uidSz = sizeof(tapUIDRef);
+    st = AudioObjectGetPropertyData(tap_id, &uidAddr, 0, NULL, &uidSz, &tapUIDRef);
+    if (st != noErr || !tapUIDRef) {
+        NSLog(@"[ard-mac] Failed to read kAudioTapPropertyUID (status=%d)", (int)st);
+        destroyTap(tap_id);
+        return NULL;
+    }
+    NSString *tapUID = CFBridgingRelease(tapUIDRef);
+
+    AudioStreamBasicDescription tapASBD;
+    memset(&tapASBD, 0, sizeof(tapASBD));
+    AudioObjectPropertyAddress fmtAddr = {
+        (AudioObjectPropertySelector)'tfmt', /* kAudioTapPropertyFormat */
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 fmtSz = sizeof(tapASBD);
+    AudioObjectGetPropertyData(tap_id, &fmtAddr, 0, NULL, &fmtSz, &tapASBD);
+
+    NSString *outUID = ard_mac_default_output_uid();
+    NSString *aggUID = [NSString stringWithFormat:@"com.ard.host.audiotap.%@", [[NSUUID UUID] UUIDString]];
+    /* Bind default output device as clock subdevice so AudioDeviceStart starts immediately;
+     * we read kAudioDevicePropertyNominalSampleRate below and resample (e.g. 44.1kHz -> 48kHz). */
+    NSMutableDictionary *aggDesc = [NSMutableDictionary dictionaryWithDictionary:@{
+        @kAudioAggregateDeviceNameKey: @"ARD System Audio Tap",
+        @kAudioAggregateDeviceUIDKey: aggUID,
+        @kAudioAggregateDeviceIsPrivateKey: @YES,
+        @kAudioAggregateDeviceIsStackedKey: @NO,
+        @kAudioAggregateDeviceTapAutoStartKey: @YES,
+        @kAudioAggregateDeviceTapListKey: @[
+            @{
+                @kAudioSubTapUIDKey: tapUID,
+                @kAudioSubTapDriftCompensationKey: @YES
+            }
+        ]
+    }];
+    if (outUID.length > 0) {
+        aggDesc[@kAudioAggregateDeviceMainSubDeviceKey] = outUID;
+        aggDesc[@kAudioAggregateDeviceClockDeviceKey] = outUID;
+        aggDesc[@kAudioAggregateDeviceSubDeviceListKey] = @[
+            @{ @kAudioSubDeviceUIDKey: outUID }
+        ];
+    }
+
+    AudioObjectID agg_dev = kAudioObjectUnknown;
+    st = AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)aggDesc, &agg_dev);
+    if (st != noErr || agg_dev == kAudioObjectUnknown) {
+        NSLog(@"[ard-mac] AudioHardwareCreateAggregateDevice failed (status=%d)", (int)st);
+        destroyTap(tap_id);
+        return NULL;
+    }
+
+    /* Read actual input stream ASBD and true nominal sample rate of the aggregate device */
+    AudioStreamBasicDescription devASBD;
+    memset(&devASBD, 0, sizeof(devASBD));
+    AudioObjectPropertyAddress inFmtAddr = {
+        kAudioDevicePropertyStreamFormat,
+        kAudioObjectPropertyScopeInput,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 devFmtSz = sizeof(devASBD);
+    if (AudioObjectGetPropertyData(agg_dev, &inFmtAddr, 0, NULL, &devFmtSz, &devASBD) == noErr &&
+        devASBD.mSampleRate > 0.0) {
+        tapASBD = devASBD;
+    }
+    Float64 nominalSR = 0.0;
+    UInt32 srSz = sizeof(nominalSR);
+    AudioObjectPropertyAddress srAddr = {
+        kAudioDevicePropertyNominalSampleRate,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    if (AudioObjectGetPropertyData(agg_dev, &srAddr, 0, NULL, &srSz, &nominalSR) == noErr &&
+        nominalSR > 1000.0) {
+        tapASBD.mSampleRate = nominalSR;
+    }
+
+    ArdMacAudio *a = (ArdMacAudio *)calloc(1, sizeof(ArdMacAudio));
+    if (!a) {
+        AudioHardwareDestroyAggregateDevice(agg_dev);
+        destroyTap(tap_id);
+        return NULL;
+    }
+    a->using_tap = 1;
+    a->tap_id = tap_id;
+    a->agg_dev = agg_dev;
+    a->tap_asbd = tapASBD;
+    a->target_sample_rate = sample_rate > 0 ? sample_rate : 48000;
+    a->callback = cb;
+    a->user_data = user_data;
+    atomic_store(&a->stopping, 0);
+    atomic_store(&a->tap_callbacks, 0);
+    atomic_store(&a->logged_audio_flow, 0);
+
+    st = AudioDeviceCreateIOProcID(agg_dev, ard_mac_tap_ioproc, a, &a->io_proc_id);
+    if (st != noErr || !a->io_proc_id) {
+        NSLog(@"[ard-mac] AudioDeviceCreateIOProcID failed (status=%d)", (int)st);
+        AudioHardwareDestroyAggregateDevice(agg_dev);
+        destroyTap(tap_id);
+        free(a);
+        return NULL;
+    }
+
+    st = AudioDeviceStart(agg_dev, a->io_proc_id);
+    if (st != noErr) {
+        NSLog(@"[ard-mac] AudioDeviceStart failed (status=%d)", (int)st);
+        AudioDeviceDestroyIOProcID(agg_dev, a->io_proc_id);
+        AudioHardwareDestroyAggregateDevice(agg_dev);
+        destroyTap(tap_id);
+        free(a);
+        return NULL;
+    }
+
+    NSLog(@"[ard-mac] CoreAudio system audio tap active (src=%.0fHz %uch fmt=0x%x -> %dHz 2ch PCM16, mute_host=%d)",
+          tapASBD.mSampleRate, (unsigned)tapASBD.mChannelsPerFrame, (unsigned)tapASBD.mFormatFlags,
+          a->target_sample_rate, mute_host);
+    return a;
 }
 
 @interface ArdScAudioDelegate : NSObject <SCStreamOutput, SCStreamDelegate>
@@ -1124,6 +1444,14 @@ ArdMacAudio *ard_mac_audio_create(
     void *user_data
 ) {
     @autoreleasepool {
+        /* 1. Prefer macOS 14.2+ CoreAudio System Audio Tap (same native API Sunshine uses).
+         * Captures full system audio with native CATapMutedWhenTapped support & zero virtual driver. */
+        ArdMacAudio *tapAudio = ard_mac_audio_create_tap(sample_rate, mute_host, cb, user_data);
+        if (tapAudio) {
+            return tapAudio;
+        }
+
+        /* 2. Fallback for macOS 13.x: ScreenCaptureKit audio */
         NSOperatingSystemVersion v13 = { 13, 0, 0 };
         if (![[NSProcessInfo processInfo] isOperatingSystemAtLeastVersion:v13]) {
             NSLog(@"[ard-mac] ScreenCaptureKit audio requires macOS 13.0+; skipping audio stream.");
@@ -1217,6 +1545,25 @@ void ard_mac_audio_destroy(ArdMacAudio *a) {
     if (!a) return;
     @autoreleasepool {
         atomic_store(&a->stopping, 1);
+        if (a->using_tap) {
+            if (a->agg_dev != kAudioObjectUnknown && a->io_proc_id) {
+                AudioDeviceStop(a->agg_dev, a->io_proc_id);
+                AudioDeviceDestroyIOProcID(a->agg_dev, a->io_proc_id);
+                a->io_proc_id = NULL;
+            }
+            if (a->agg_dev != kAudioObjectUnknown) {
+                AudioHardwareDestroyAggregateDevice(a->agg_dev);
+                a->agg_dev = kAudioObjectUnknown;
+            }
+            if (a->tap_id != kAudioObjectUnknown) {
+                ArdAudioDestroyTapFn destroyTap =
+                    (ArdAudioDestroyTapFn)dlsym(RTLD_DEFAULT, "AudioHardwareDestroyProcessTap");
+                if (destroyTap) destroyTap(a->tap_id);
+                a->tap_id = kAudioObjectUnknown;
+            }
+            free(a);
+            return;
+        }
         if (a->sc_stream) {
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
             [a->sc_stream stopCaptureWithCompletionHandler:^(NSError *error) {

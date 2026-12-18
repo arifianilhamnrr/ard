@@ -734,8 +734,8 @@ fn handle_connection(
         })
         .map_err(|e| e.to_string())?;
 
-    // Dedicated non-blocking TCP media sender thread (handles both video & 10ms Opus audio frames)
-    let (media_tx, media_rx) = mpsc::sync_channel::<Message>(8);
+    // Dedicated non-blocking TCP media sender thread (handles both video & 10ms audio frames)
+    let (media_tx, media_rx) = mpsc::sync_channel::<Message>(24);
     let sender_writer = writer.clone();
     let sender_stop = stop.clone();
     let sender_thread = thread::Builder::new()

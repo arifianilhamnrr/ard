@@ -172,6 +172,8 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <true/>
   <key>NSScreenCaptureUsageDescription</key>
   <string>ARD Host needs Screen Recording permission to capture the virtual display and system audio for your Android tablet.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>ARD Host uses macOS System Audio Tap to stream Mac system audio to your connected Android tablet.</string>
   <key>NSCameraUsageDescription</key>
   <string>ARD Host feeds video from your Android tablet into the ARD Tablet Camera virtual webcam.</string>
   <key>NSLocalNetworkUsageDescription</key>
