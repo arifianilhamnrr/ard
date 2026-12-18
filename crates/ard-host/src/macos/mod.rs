@@ -1,11 +1,14 @@
-use ard_proto::{AudioMode, Message, VideoCodec};
+use ard_proto::{AudioConfigMsg, AudioMode, Message, VideoCodec};
 use log::{info, warn};
 use std::collections::VecDeque;
-use std::os::raw::{c_int, c_uint, c_void};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::ffi::CString;
+use std::os::raw::{c_char, c_int, c_uint, c_void};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use crate::backend::{BackendConfig, EncodedFrame, InputCommand, StreamParams, StreamSession};
 
 #[derive(Debug, Clone)]
 pub struct TrayStatus {
@@ -18,35 +21,216 @@ pub struct TrayStatus {
     pub stream_summary: String,
 }
 
-#[derive(Clone)]
-pub struct TrayController;
-
-impl TrayController {
-    pub fn disabled(_status: TrayStatus) -> Self {
-        Self
-    }
-    pub fn spawn(_initial: TrayStatus, _active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>) -> Self {
-        Self
-    }
-    pub fn update<F: FnOnce(&mut TrayStatus)>(&self, _f: F) {}
+fn format_tray_fields(s: &TrayStatus) -> (String, String, String, bool) {
+    let connected = s.connected_client.is_some();
+    let status_line = if let Some(client) = &s.connected_client {
+        if s.stream_summary.is_empty() {
+            format!("● Connected: {client}")
+        } else {
+            format!("● Connected: {client} ({})", s.stream_summary)
+        }
+    } else {
+        format!("○ Listening on :{} (USB + Wi-Fi)", s.port)
+    };
+    let host_info = format!("Host ID: {} ({} paired)", s.host_id, s.paired_count);
+    (status_line, s.pin.clone(), host_info, connected)
 }
 
-pub struct MacAudioStreamer;
+#[derive(Clone)]
+pub struct TrayController {
+    status: Arc<Mutex<TrayStatus>>,
+    active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    enabled: bool,
+}
+
+extern "C" fn on_mac_tray_disconnect(user_data: *mut c_void) {
+    if user_data.is_null() {
+        return;
+    }
+    let cancel_slot = unsafe { &*(user_data as *const Arc<Mutex<Option<Arc<AtomicBool>>>>) };
+    if let Some(flag) = cancel_slot.lock().unwrap().as_ref() {
+        flag.store(true, Ordering::SeqCst);
+    }
+}
+
+impl TrayController {
+    pub fn disabled(status: TrayStatus) -> Self {
+        Self {
+            status: Arc::new(Mutex::new(status)),
+            active_cancel: Arc::new(Mutex::new(None)),
+            enabled: false,
+        }
+    }
+
+    pub fn spawn(
+        initial: TrayStatus,
+        active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    ) -> Self {
+        Self {
+            status: Arc::new(Mutex::new(initial)),
+            active_cancel,
+            enabled: true,
+        }
+    }
+
+    pub fn update<F: FnOnce(&mut TrayStatus)>(&self, f: F) {
+        let snap = {
+            let mut guard = self.status.lock().unwrap();
+            f(&mut guard);
+            guard.clone()
+        };
+        if !self.enabled {
+            return;
+        }
+        let (status_line, pin, host_info, connected) = format_tray_fields(&snap);
+        let c_status = CString::new(status_line).unwrap_or_else(|_| CString::new("ARD Host").unwrap());
+        let c_pin = CString::new(pin).unwrap_or_else(|_| CString::new("----").unwrap());
+        let c_info = CString::new(host_info).unwrap_or_else(|_| CString::new("ARD Host").unwrap());
+        unsafe {
+            ard_mac_tray_update(
+                c_status.as_ptr(),
+                c_pin.as_ptr(),
+                c_info.as_ptr(),
+                if connected { 1 } else { 0 },
+            );
+        }
+    }
+
+    /// Runs Cocoa's NSApplication main event loop + NSStatusItem menu bar icon.
+    /// Must be invoked on the process main thread on macOS.
+    pub fn run_main_loop(&self) {
+        if !self.enabled {
+            return;
+        }
+        let snap = self.status.lock().unwrap().clone();
+        let (status_line, pin, host_info, connected) = format_tray_fields(&snap);
+        let c_status = CString::new(status_line).unwrap_or_else(|_| CString::new("ARD Host").unwrap());
+        let c_pin = CString::new(pin).unwrap_or_else(|_| CString::new("----").unwrap());
+        let c_info = CString::new(host_info).unwrap_or_else(|_| CString::new("ARD Host").unwrap());
+
+        let ctx_box = Box::new(self.active_cancel.clone());
+        let ctx_ptr = Box::into_raw(ctx_box) as *mut c_void;
+        info!("macOS Menu Bar tray icon active (NSStatusItem)");
+        unsafe {
+            ard_mac_tray_init_and_run(
+                c_status.as_ptr(),
+                c_pin.as_ptr(),
+                c_info.as_ptr(),
+                if connected { 1 } else { 0 },
+                on_mac_tray_disconnect,
+                ctx_ptr,
+            );
+        }
+    }
+}
+
+/* ===================== SCREENCAPTUREKIT AUDIO STREAMER ===================== */
+
+#[repr(C)]
+struct ArdMacAudioRaw {
+    _private: [u8; 0],
+}
+
+type AudioCallbackFn = extern "C" fn(
+    user_data: *mut c_void,
+    pcm16_data: *const u8,
+    len: c_int,
+    pts_us: u64,
+);
+
+struct AudioCallbackCtx {
+    tx: SyncSender<Message>,
+    seq: AtomicU32,
+    start: Instant,
+}
+
+extern "C" fn on_mac_audio_pcm16(
+    user_data: *mut c_void,
+    pcm16_data: *const u8,
+    len: c_int,
+    _pts_us: u64,
+) {
+    if user_data.is_null() || pcm16_data.is_null() || len <= 0 {
+        return;
+    }
+    let ctx = unsafe { &*(user_data as *const AudioCallbackCtx) };
+    let slice = unsafe { std::slice::from_raw_parts(pcm16_data, len as usize) };
+    let seq = ctx.seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let pts_us = ctx.start.elapsed().as_micros() as u64;
+    let msg = Message::AudioFrame {
+        seq,
+        pts_us,
+        data: slice.to_vec(),
+    };
+    let _ = ctx.tx.try_send(msg);
+}
+
+pub struct MacAudioStreamer {
+    raw: *mut ArdMacAudioRaw,
+    _ctx: Box<AudioCallbackCtx>,
+}
+
+unsafe impl Send for MacAudioStreamer {}
 
 impl MacAudioStreamer {
     pub fn start(
         mode: AudioMode,
-        _mute_host: bool,
-        _tx: SyncSender<Message>,
+        mute_host: bool,
+        tx: SyncSender<Message>,
     ) -> Result<Option<Self>, String> {
-        if mode != AudioMode::Off {
-            warn!("macOS ScreenCaptureKit audio capture coming next; video streaming continues.");
+        if mode == AudioMode::Off {
+            return Ok(None);
         }
-        Ok(None)
+
+        // ScreenCaptureKit captures 48kHz stereo system audio cleanly without any virtual audio driver.
+        let _ = tx.send(Message::AudioConfig(AudioConfigMsg {
+            codec: "pcm16".into(),
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_kbps: 1536,
+            frame_ms: 10,
+        }));
+
+        let ctx = Box::new(AudioCallbackCtx {
+            tx,
+            seq: AtomicU32::new(0),
+            start: Instant::now(),
+        });
+        let ctx_ptr = (&*ctx as *const AudioCallbackCtx) as *mut c_void;
+
+        let raw = unsafe {
+            ard_mac_audio_create(
+                48_000,
+                2,
+                if mute_host { 1 } else { 0 },
+                on_mac_audio_pcm16,
+                ctx_ptr,
+            )
+        };
+        if raw.is_null() {
+            warn!("macOS ScreenCaptureKit audio capture could not start (requires macOS 13+ & Screen Recording permission); continuing video-only.");
+            return Ok(None);
+        }
+
+        info!(
+            "macOS audio streaming active: {:?} -> 48kHz 2ch PCM16 (10ms, mute_host={})",
+            mode, mute_host
+        );
+        Ok(Some(Self { raw, _ctx: ctx }))
     }
 }
 
-use crate::backend::{BackendConfig, EncodedFrame, InputCommand, StreamParams, StreamSession};
+impl Drop for MacAudioStreamer {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { ard_mac_audio_destroy(self.raw) };
+            self.raw = std::ptr::null_mut();
+            info!("macOS audio streaming stopped");
+        }
+    }
+}
+
+/* ===================== VIDEO + VIRTUAL DISPLAY + INPUT ===================== */
 
 #[repr(C)]
 struct ArdMacStreamRaw {
@@ -61,6 +245,8 @@ type FrameCallbackFn = extern "C" fn(
     is_keyframe: c_int,
 );
 
+type VoidCallbackFn = extern "C" fn(user_data: *mut c_void);
+
 extern "C" {
     fn ard_mac_ensure_virtual_display(
         req_w: c_int,
@@ -68,8 +254,14 @@ extern "C" {
         req_fps: c_int,
         req_scale: f32,
     ) -> c_uint;
-    fn ard_mac_resolve_display_id(output_selector: *const std::os::raw::c_char) -> c_uint;
-    fn ard_mac_configure_display(display_id: c_uint, width: c_int, height: c_int, fps: c_int);
+    fn ard_mac_resolve_display_id(output_selector: *const c_char) -> c_uint;
+    fn ard_mac_configure_display_scaled(
+        display_id: c_uint,
+        width: c_int,
+        height: c_int,
+        fps: c_int,
+        scale: f32,
+    );
     fn ard_mac_stream_create(
         display_id: c_uint,
         width: c_int,
@@ -82,6 +274,30 @@ extern "C" {
     ) -> *mut ArdMacStreamRaw;
     fn ard_mac_stream_force_idr(stream: *mut ArdMacStreamRaw);
     fn ard_mac_stream_destroy(stream: *mut ArdMacStreamRaw);
+
+    fn ard_mac_audio_create(
+        sample_rate: c_int,
+        channels: c_int,
+        mute_host: c_int,
+        cb: AudioCallbackFn,
+        user_data: *mut c_void,
+    ) -> *mut ArdMacAudioRaw;
+    fn ard_mac_audio_destroy(audio: *mut ArdMacAudioRaw);
+
+    fn ard_mac_tray_init_and_run(
+        initial_status: *const c_char,
+        initial_pin: *const c_char,
+        initial_host_info: *const c_char,
+        initially_connected: c_int,
+        on_disconnect: VoidCallbackFn,
+        disconnect_ctx: *mut c_void,
+    );
+    fn ard_mac_tray_update(
+        status_line: *const c_char,
+        pin: *const c_char,
+        host_info: *const c_char,
+        is_connected: c_int,
+    );
 
     fn ard_mac_pointer_abs(display_id: c_uint, x_norm: f32, y_norm: f32);
     fn ard_mac_pointer_rel(display_id: c_uint, dx: f32, dy: f32);
@@ -127,7 +343,7 @@ fn is_virtual_output_selector(selector: &str) -> bool {
 }
 
 fn resolve_display_id(output_name: &str) -> u32 {
-    let c_sel = std::ffi::CString::new(output_name).unwrap_or_else(|_| std::ffi::CString::new("virtual").unwrap());
+    let c_sel = CString::new(output_name).unwrap_or_else(|_| CString::new("virtual").unwrap());
     unsafe { ard_mac_resolve_display_id(c_sel.as_ptr()) }
 }
 
@@ -249,11 +465,12 @@ impl MacStreamSession {
         } else {
             self.display_id = resolve_display_id(&self.cfg.output_name);
             unsafe {
-                ard_mac_configure_display(
+                ard_mac_configure_display_scaled(
                     self.display_id,
                     params.width as c_int,
                     params.height as c_int,
                     params.fps as c_int,
+                    params.scale,
                 );
             }
         }
@@ -285,8 +502,8 @@ impl MacStreamSession {
         self.raw_stream = stream;
         self.codec = params.codec;
         info!(
-            "macOS VideoToolbox stream started: display={} {}x{}@{}fps {}kbps {:?}",
-            self.display_id, params.width, params.height, params.fps, params.bitrate_kbps, params.codec
+            "macOS VideoToolbox stream started: display={} {}x{}@{}fps {}kbps {:?} scale={:.2}",
+            self.display_id, params.width, params.height, params.fps, params.bitrate_kbps, params.codec, params.scale
         );
         Ok(())
     }
@@ -323,7 +540,7 @@ impl StreamSession for MacStreamSession {
             unsafe { ard_mac_stream_force_idr(self.raw_stream) };
         }
 
-        let deadline = std::time::Instant::now() + timeout;
+        let deadline = Instant::now() + timeout;
         let mut guard = self.queue.frames.lock().unwrap();
         loop {
             if let Some(frame) = guard.pop_front() {
@@ -332,7 +549,7 @@ impl StreamSession for MacStreamSession {
             if wake_flag.load(Ordering::Relaxed) {
                 return Ok(None);
             }
-            let now = std::time::Instant::now();
+            let now = Instant::now();
             if now >= deadline {
                 return Ok(None);
             }

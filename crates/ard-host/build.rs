@@ -58,9 +58,12 @@ fn build_macos() {
 
     for fw in [
         "Foundation",
+        "AppKit",
         "CoreGraphics",
         "CoreMedia",
         "CoreVideo",
+        "CoreAudio",
+        "AudioToolbox",
         "VideoToolbox",
         "ScreenCaptureKit",
         "ApplicationServices",

@@ -500,7 +500,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
             if (!isConnected) {
                 LiquidGlassSurface(
                     modifier = Modifier.align(Alignment.Center),
-                    shape = RoundedCornerShape(26.dp),
+                    cornerRadius = 28.dp,
                     elevated = true,
                 ) {
                     Column(
@@ -561,7 +561,8 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 LiquidGlassSurface(
-                    shape = RoundedCornerShape(999.dp),
+                    cornerRadius = 999.dp,
+                    material = GlassMaterialMode.CLEAR,
                     modifier = Modifier
                         .heightIn(min = 40.dp)
                         .clickable { hudExpanded = !hudExpanded },
@@ -588,7 +589,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
                                 text = "${stats.fps} fps",
                                 color = glass.textPrimary,
                                 fontSize = 12.sp,
-                                fontFamily = FontFamily.Monospace,
+                                fontFamily = GeistMonoFontFamily,
                             )
                             if (displayTemp > 1f) {
                                 Text(
@@ -601,21 +602,21 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
                                     color = tempColor,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    fontFamily = FontFamily.Monospace,
+                                    fontFamily = GeistMonoFontFamily,
                                 )
                             }
                             Text(
                                 text = "· ${stats.rttMs} ms",
                                 color = glass.textSecondary,
                                 fontSize = 12.sp,
-                                fontFamily = FontFamily.Monospace,
+                                fontFamily = GeistMonoFontFamily,
                             )
                         } else {
                             Text(
                                 text = "ARD",
                                 color = glass.textPrimary,
                                 fontSize = 12.sp,
-                                fontFamily = FontFamily.Monospace,
+                                fontFamily = GeistMonoFontFamily,
                             )
                         }
                         Icon(
@@ -629,7 +630,8 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
 
                 AnimatedVisibility(visible = hudExpanded) {
                     LiquidGlassSurface(
-                        shape = RoundedCornerShape(24.dp),
+                        cornerRadius = 24.dp,
+                        material = GlassMaterialMode.CLEAR,
                         elevated = true,
                     ) {
                         Column(
@@ -647,7 +649,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
                                     text = "${stats.width}×${stats.height} · ${stats.codec.uppercase()} · ${"%.1f".format(mbps)} Mbps",
                                     color = glass.textSecondary,
                                     style = MaterialTheme.typography.labelSmall,
-                                    fontFamily = FontFamily.Monospace,
+                                    fontFamily = GeistMonoFontFamily,
                                 )
                                 if (stats.cpuTempC > 1f || stats.gpuTempC > 1f) {
                                     val thermalParts = buildList {
@@ -662,7 +664,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamCallba
                                         else if (stats.cpuTempC >= 65f) glass.statusWarm
                                         else glass.statusOnline,
                                         style = MaterialTheme.typography.labelSmall,
-                                        fontFamily = FontFamily.Monospace,
+                                        fontFamily = GeistMonoFontFamily,
                                     )
                                 }
                             }

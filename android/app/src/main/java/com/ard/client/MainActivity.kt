@@ -42,7 +42,7 @@ import kotlinx.coroutines.launch
 import kotlin.concurrent.thread
 import kotlin.math.roundToInt
 
-private const val APP_VERSION_LABEL = "v0.5.2"
+private const val APP_VERSION_LABEL = "v0.5.3"
 
 class MainActivity : ComponentActivity() {
     private var discoveryHelper: LanDiscoveryHelper? = null
@@ -171,9 +171,6 @@ private fun ProfileManagerScreen(
                     elevated = true,
                     accentTinted = true,
                     interactive = true,
-                    blurRadius = 10.dp,
-                    refractionHeight = 52.dp,
-                    dispersion = 0.18f,
                     modifier = Modifier
                         .height(54.dp)
                         .clickable { editingProfile = ConnectionProfile() },
@@ -473,7 +470,7 @@ private fun BrandIdentityBlock(screenSummary: String) {
                         text = APP_VERSION_LABEL,
                         color = glass.textSecondary,
                         style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
+                        fontFamily = GeistMonoFontFamily,
                     )
                 }
             }
@@ -481,7 +478,7 @@ private fun BrandIdentityBlock(screenSummary: String) {
                 text = screenSummary,
                 color = glass.textSecondary,
                 style = MaterialTheme.typography.bodySmall,
-                fontFamily = FontFamily.Monospace,
+                fontFamily = GeistMonoFontFamily,
             )
         }
     }
@@ -496,16 +493,19 @@ private fun GlassActionPill(
     onClick: () -> Unit,
 ) {
     val glass = LocalLiquidGlass.current
-    LiquidGlassSurface(
+    val interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    // Inner control inside the glass rail (obeys DESIGN.md §1.3: no glass-on-glass)
+    LiquidInnerSurface(
         cornerRadius = 999.dp,
-        interactive = true,
-        blurRadius = 8.dp,
-        refractionHeight = 44.dp,
-        dispersion = 0.16f,
-        shadowElevation = 4.dp,
+        interactionSource = interactionSource,
         modifier = modifier
             .heightIn(min = 44.dp)
-            .clickable(enabled = !loading, onClick = onClick),
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                enabled = !loading,
+                onClick = onClick,
+            ),
     ) {
         Row(
             modifier = Modifier
@@ -557,7 +557,7 @@ private fun HostsSectionContent(
                 text = "${pairedHosts.size} paired · ${discoveredHosts.size} online",
                 color = glass.textMuted,
                 style = MaterialTheme.typography.labelSmall,
-                fontFamily = FontFamily.Monospace,
+                fontFamily = GeistMonoFontFamily,
             )
         }
 
@@ -605,7 +605,7 @@ private fun HostsSectionContent(
                                 text = host.osName.uppercase(),
                                 color = glass.textMuted,
                                 style = MaterialTheme.typography.labelSmall,
-                                fontFamily = FontFamily.Monospace,
+                                fontFamily = GeistMonoFontFamily,
                             )
                         }
                     }
@@ -613,7 +613,7 @@ private fun HostsSectionContent(
                         text = "${host.ip}:${host.port}",
                         color = glass.textSecondary,
                         style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
+                        fontFamily = GeistMonoFontFamily,
                     )
                 }
 
@@ -689,7 +689,7 @@ private fun HostsSectionContent(
                         text = "Auto-IP ready · last ${ph.lastIp}",
                         color = glass.textMuted,
                         style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
+                        fontFamily = GeistMonoFontFamily,
                     )
                 }
                 IconButton(
@@ -739,11 +739,8 @@ private fun LiquidProfileCard(
     }
 
     LiquidGlassSurface(
-        cornerRadius = 26.dp,
+        cornerRadius = 28.dp,
         interactive = true,
-        blurRadius = 10.dp,
-        refractionHeight = 48.dp,
-        dispersion = 0.16f,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
@@ -772,14 +769,14 @@ private fun LiquidProfileCard(
                             color = if (isUsb) glass.statusOnline else glass.accent,
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
-                            fontFamily = FontFamily.Monospace,
+                            fontFamily = GeistMonoFontFamily,
                         )
                     }
                     Text(
                         text = endpointLabel,
                         color = glass.textSecondary,
                         style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
+                        fontFamily = GeistMonoFontFamily,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -835,7 +832,7 @@ private fun LiquidProfileCard(
                     text = "$resLabel · ${profile.fps}Hz · ${profile.bitrateKbps / 1000} Mbps · ${profile.codec.uppercase()}",
                     color = glass.textSecondary,
                     style = MaterialTheme.typography.bodySmall,
-                    fontFamily = FontFamily.Monospace,
+                    fontFamily = GeistMonoFontFamily,
                 )
             }
 
@@ -852,23 +849,24 @@ private fun LiquidProfileCard(
                 FrostedTag("${profile.displayScale}×")
             }
 
-            // Footer: Primary Connect Liquid Glass capsule
+            // Footer: Primary Connect inner accent capsule (no glass-on-glass inside card)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                LiquidGlassSurface(
+                val connectInteraction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+                LiquidInnerSurface(
                     cornerRadius = 999.dp,
-                    accentTinted = true,
-                    interactive = true,
-                    blurRadius = 8.dp,
-                    refractionHeight = 48.dp,
-                    dispersion = 0.18f,
-                    shadowElevation = 6.dp,
+                    accentSelected = true,
+                    interactionSource = connectInteraction,
                     modifier = Modifier
                         .heightIn(min = 44.dp)
-                        .clickable(onClick = onConnect),
+                        .clickable(
+                            interactionSource = connectInteraction,
+                            indication = null,
+                            onClick = onConnect,
+                        ),
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 22.dp, vertical = 10.dp),
@@ -900,14 +898,15 @@ private fun FrostedTag(text: String) {
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(999.dp))
-            .background(if (glass.isDark) Color(0x26FFFFFF) else Color(0x40FFFFFF))
-            .border(0.6.dp, if (glass.isDark) Color(0x3DFFFFFF) else Color(0x66FFFFFF), RoundedCornerShape(999.dp))
+            .background(glass.innerFill)
+            .border(0.75.dp, glass.hairline.copy(alpha = 0.42f), RoundedCornerShape(999.dp))
             .padding(horizontal = 11.dp, vertical = 5.dp),
     ) {
         Text(
             text = text,
-            color = glass.textPrimary.copy(alpha = 0.88f),
+            color = glass.textSecondary,
             style = MaterialTheme.typography.labelSmall,
+            fontFamily = GeistMonoFontFamily,
         )
     }
 }

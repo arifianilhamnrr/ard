@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-TAG="${1:-v0.5.2}"
+TAG="${1:-v0.5.3}"
 CLEAN_VER="${TAG#v}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="$ROOT_DIR/out"
 mkdir -p "$OUT_DIR"
 
-echo "==> Packaging ARD Host ${TAG} (macOS Universal .app + .dmg + .pkg)..."
+echo "==> Packaging ARD Host ${TAG} (macOS Universal Menu Bar .app + .dmg + .pkg)..."
 
 # 1. Generate AppIcon.icns from FigCraft-exported 1024x1024 PNG
 ICONSET="$OUT_DIR/AppIcon.iconset"
@@ -20,7 +20,7 @@ for sz in 16 32 128 256 512; do
 done
 iconutil -c icns "$ICONSET" -o "$OUT_DIR/AppIcon.icns"
 
-# 2. Assemble ARD Host.app bundle (with bundled adb for zero-setup USB adb reverse!)
+# 2. Assemble ARD Host.app bundle (native Menu Bar app with LSUIElement + bundled adb)
 APP="$OUT_DIR/ARD Host.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -28,25 +28,6 @@ cp "$OUT_DIR/ard-host" "$APP/Contents/MacOS/ard-host"
 cp "$OUT_DIR/adb" "$APP/Contents/MacOS/adb"
 cp "$OUT_DIR/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 chmod +x "$APP/Contents/MacOS/ard-host" "$APP/Contents/MacOS/adb"
-
-cat > "$APP/Contents/MacOS/ARDHostLauncher" <<'LAUNCHER'
-#!/usr/bin/env bash
-DIR="$(cd "$(dirname "$0")" && pwd)"
-LOG="$HOME/Library/Logs/ard-host.log"
-mkdir -p "$HOME/Library/Logs"
-pkill -x ard-host >/dev/null 2>&1 || true
-"$DIR/ard-host" --output virtual --port 48100 >>"$LOG" 2>&1 &
-HOST_PID=$!
-sleep 1.4
-PIN=$(grep -E "Pairing PIN" "$LOG" | tail -n 1 | sed -E 's/.*Pairing PIN[[:space:]]*:[[:space:]]*([0-9]{4}).*/\1/' || true)
-if [[ -n "$PIN" ]]; then
-  osascript -e "display notification \"Virtual Display + USB ADB Reverse active. Wi-Fi PIN: ${PIN}\" with title \"ARD Host Running\"" >/dev/null 2>&1 || true
-else
-  osascript -e "display notification \"Virtual Display + USB ADB Reverse active on port 48100.\" with title \"ARD Host Running\"" >/dev/null 2>&1 || true
-fi
-wait "$HOST_PID"
-LAUNCHER
-chmod +x "$APP/Contents/MacOS/ARDHostLauncher"
 
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -64,19 +45,21 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleShortVersionString</key>
   <string>${CLEAN_VER}</string>
   <key>CFBundleExecutable</key>
-  <string>ARDHostLauncher</string>
+  <string>ard-host</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>LSMinimumSystemVersion</key>
   <string>12.3</string>
+  <key>LSUIElement</key>
+  <true/>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSScreenCaptureUsageDescription</key>
-  <string>ARD Host needs Screen Recording permission to capture the virtual display for your Android tablet.</string>
+  <string>ARD Host needs Screen Recording permission to capture the virtual display and system audio for your Android tablet.</string>
   <key>NSLocalNetworkUsageDescription</key>
-  <string>ARD Host discovers and streams low-latency video to your paired Android tablet over local Wi-Fi.</string>
+  <string>ARD Host discovers and streams low-latency video and audio to your paired Android tablet over local Wi-Fi.</string>
   <key>NSBonjourServices</key>
   <array>
     <string>_ard._tcp</string>

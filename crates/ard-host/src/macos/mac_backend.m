@@ -1,7 +1,10 @@
 #import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
+#import <CoreAudio/CoreAudio.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <ApplicationServices/ApplicationServices.h>
@@ -20,6 +23,15 @@ typedef void (*ArdMacFrameCallback)(
     uint64_t pts_us,
     int is_keyframe
 );
+
+typedef void (*ArdMacAudioCallback)(
+    void *user_data,
+    const uint8_t *pcm16_data,
+    int len,
+    uint64_t pts_us
+);
+
+typedef void (*ArdMacVoidCallback)(void *user_data);
 
 /* ===================== BUILT-IN NATIVE VIRTUAL DISPLAY (CGVirtualDisplay) =====================
  * Uses Apple's built-in CoreGraphics CGVirtualDisplay Objective-C runtime API (macOS 11+,
@@ -66,6 +78,8 @@ static dispatch_queue_t g_vdisp_queue = nil;
 static CGDirectDisplayID g_virtual_display_id = 0;
 static int g_vdisp_last_w = 0;
 static int g_vdisp_last_h = 0;
+static int g_vdisp_logical_w = 0;
+static int g_vdisp_logical_h = 0;
 static int g_vdisp_last_fps = 0;
 static float g_vdisp_last_scale = 0.0f;
 
@@ -80,7 +94,9 @@ static int is_virtual_selector(const char *selector) {
 static int g_vdisp_atexit_registered = 0;
 
 void ard_mac_destroy_virtual_display(void);
+void ard_mac_configure_display_scaled(uint32_t display_id, int req_w, int req_h, int req_fps, float req_scale);
 void ard_mac_configure_display(uint32_t display_id, int req_w, int req_h, int req_fps);
+void ard_mac_restore_audio_mute(void);
 
 uint32_t ard_mac_ensure_virtual_display(int req_w, int req_h, int req_fps, float req_scale) {
     @autoreleasepool {
@@ -180,10 +196,20 @@ uint32_t ard_mac_ensure_virtual_display(int req_w, int req_h, int req_fps, float
                 g_vdisp_last_h = req_h;
                 g_vdisp_last_fps = req_fps;
                 g_vdisp_last_scale = req_scale;
+                /* Track expected logical point dimensions (differs from backing pixels in HiDPI modes) */
+                if (req_scale > 1.08f) {
+                    int lw = ((int)roundf((float)req_w / req_scale)) & ~1;
+                    int lh = ((int)roundf((float)req_h / req_scale)) & ~1;
+                    g_vdisp_logical_w = (lw >= 640 && lh >= 480) ? lw : req_w;
+                    g_vdisp_logical_h = (lw >= 640 && lh >= 480) ? lh : req_h;
+                } else {
+                    g_vdisp_logical_w = req_w;
+                    g_vdisp_logical_h = req_h;
+                }
                 /* Give WindowServer a moment to publish the new virtual display mode to ScreenCaptureKit */
                 usleep(newly_created ? 220000 : 120000);
                 CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
-                ard_mac_configure_display(g_virtual_display_id, req_w, req_h, req_fps);
+                ard_mac_configure_display_scaled(g_virtual_display_id, req_w, req_h, req_fps, req_scale);
                 CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
             }
         }
@@ -200,6 +226,8 @@ void ard_mac_destroy_virtual_display(void) {
             g_virtual_display_id = 0;
             g_vdisp_last_w = 0;
             g_vdisp_last_h = 0;
+            g_vdisp_logical_w = 0;
+            g_vdisp_logical_h = 0;
             g_vdisp_last_fps = 0;
             g_vdisp_last_scale = 0.0f;
         }
@@ -246,9 +274,22 @@ uint32_t ard_mac_resolve_display_id(const char *selector) {
 }
 
 void ard_mac_configure_display(uint32_t display_id, int req_w, int req_h, int req_fps) {
+    ard_mac_configure_display_scaled(display_id, req_w, req_h, req_fps, 1.0f);
+}
+
+void ard_mac_configure_display_scaled(uint32_t display_id, int req_w, int req_h, int req_fps, float req_scale) {
     NSDictionary *opts = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes : @YES };
     CFArrayRef modes = CGDisplayCopyAllDisplayModes(display_id, (__bridge CFDictionaryRef)opts);
     if (!modes) return;
+
+    int want_hidpi = (req_scale > 1.08f);
+    int target_log_w = want_hidpi ? (((int)roundf((float)req_w / req_scale)) & ~1) : req_w;
+    int target_log_h = want_hidpi ? (((int)roundf((float)req_h / req_scale)) & ~1) : req_h;
+    if (target_log_w < 640 || target_log_h < 480) {
+        target_log_w = req_w;
+        target_log_h = req_h;
+        want_hidpi = 0;
+    }
 
     CGDisplayModeRef best = NULL;
     int best_score = INT32_MAX;
@@ -260,19 +301,27 @@ void ard_mac_configure_display(uint32_t display_id, int req_w, int req_h, int re
         int lw = (int)CGDisplayModeGetWidth(m);
         int lh = (int)CGDisplayModeGetHeight(m);
 
-        /* Match orientation first (important for auto-rotate with BetterDisplay virtual monitor!) */
+        /* Match orientation first (important for auto-rotate with virtual monitors!) */
         int want_portrait = (req_h > req_w);
-        int mode_portrait = (ph > pw);
+        int mode_portrait = (lh > lw);
         if (want_portrait != mode_portrait) continue;
 
-        /* Prefer exact pixel match, then logical match */
-        int diff_px = abs(pw - req_w) + abs(ph - req_h);
-        int diff_log = abs(lw - req_w) + abs(lh - req_h);
-        int diff = diff_px < diff_log ? diff_px : diff_log;
+        int is_hidpi_mode = (pw > lw) ? 1 : 0;
+        int diff;
+        int hidpi_pen = 0;
+        if (want_hidpi) {
+            diff = abs(lw - target_log_w) + abs(lh - target_log_h);
+            hidpi_pen = is_hidpi_mode ? 0 : 120;
+        } else {
+            int diff_px = abs(pw - req_w) + abs(ph - req_h);
+            int diff_log = abs(lw - req_w) + abs(lh - req_h);
+            diff = diff_px < diff_log ? diff_px : diff_log;
+            hidpi_pen = is_hidpi_mode ? 80 : 0;
+        }
 
         double rate = CGDisplayModeGetRefreshRate(m);
         int rate_pen = (rate > 1.0) ? (int)fabs(rate - (double)req_fps) * 4 : 0;
-        int score = diff * 10 + rate_pen;
+        int score = diff * 10 + hidpi_pen + rate_pen;
 
         if (score < best_score) {
             best_score = score;
@@ -281,11 +330,24 @@ void ard_mac_configure_display(uint32_t display_id, int req_w, int req_h, int re
     }
 
     /* Apply only if reasonably close (e.g. virtual display supports the orientation/size) */
-    if (best && best_score < 2000) {
+    if (best && best_score < 2400) {
         CGDisplayConfigRef cfg = NULL;
         if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess) {
             if (CGConfigureDisplayWithDisplayMode(cfg, display_id, best, NULL) == kCGErrorSuccess) {
                 CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+                if (g_virtual_display_id != 0 && display_id == g_virtual_display_id) {
+                    int actual_lw = (int)CGDisplayModeGetWidth(best);
+                    int actual_lh = (int)CGDisplayModeGetHeight(best);
+                    if (actual_lw > 0 && actual_lh > 0) {
+                        g_vdisp_logical_w = actual_lw;
+                        g_vdisp_logical_h = actual_lh;
+                    }
+                    NSLog(@"[ard-mac] Active virtual display mode: logical=%dx%d px=%dx%d @%.0fHz",
+                          actual_lw, actual_lh,
+                          (int)CGDisplayModeGetPixelWidth(best),
+                          (int)CGDisplayModeGetPixelHeight(best),
+                          CGDisplayModeGetRefreshRate(best));
+                }
             } else {
                 CGCancelDisplayConfiguration(cfg);
             }
@@ -640,16 +702,31 @@ static int g_left_down = 0;
 static int g_right_down = 0;
 static CGEventFlags g_mod_flags = 0;
 
-void ard_mac_pointer_abs(uint32_t display_id, float x_norm, float y_norm) {
+/* Safe HiDPI + Non-HiDPI logical display bounds resolver:
+ * CoreGraphics events & CGWarpMouseCursorPosition operate in logical points.
+ * Uses live CGDisplayBounds whenever its orientation matches our virtual display
+ * (automatically exact for 1x non-HiDPI, 1.25x, 1.5x, and 2x HiDPI!), and falls
+ * back to tracked logical points (g_vdisp_logical_w/h) right after live rotation
+ * if CoreGraphics's bounds cache hasn't flipped orientation yet. */
+static CGRect ard_mac_effective_bounds(uint32_t display_id) {
     uint32_t target = (g_virtual_display_id != 0) ? g_virtual_display_id : display_id;
     CGRect bounds = CGDisplayBounds(target);
+    if (g_virtual_display_id != 0 && target == g_virtual_display_id &&
+        g_vdisp_logical_w > 0 && g_vdisp_logical_h > 0) {
+        int want_portrait = (g_vdisp_logical_h > g_vdisp_logical_w);
+        int cg_portrait = (bounds.size.height > bounds.size.width);
+        if (bounds.size.width < 100.0 || bounds.size.height < 100.0 || want_portrait != cg_portrait) {
+            bounds.size.width = (double)g_vdisp_logical_w;
+            bounds.size.height = (double)g_vdisp_logical_h;
+        }
+    }
+    return bounds;
+}
+
+void ard_mac_pointer_abs(uint32_t display_id, float x_norm, float y_norm) {
+    CGRect bounds = ard_mac_effective_bounds(display_id);
     double bw = bounds.size.width;
     double bh = bounds.size.height;
-    /* Use tracked virtual display dimensions so live rotation never lags behind stale CoreGraphics bounds cache */
-    if (g_virtual_display_id != 0 && target == g_virtual_display_id && g_vdisp_last_w > 0 && g_vdisp_last_h > 0) {
-        bw = (double)g_vdisp_last_w;
-        bh = (double)g_vdisp_last_h;
-    }
     if (x_norm < 0.0f) x_norm = 0.0f;
     if (x_norm > 1.0f) x_norm = 1.0f;
     if (y_norm < 0.0f) y_norm = 0.0f;
@@ -677,7 +754,7 @@ void ard_mac_pointer_abs(uint32_t display_id, float x_norm, float y_norm) {
 }
 
 void ard_mac_pointer_rel(uint32_t display_id, float dx, float dy) {
-    CGRect bounds = CGDisplayBounds(display_id);
+    CGRect bounds = ard_mac_effective_bounds(display_id);
     CGPoint pt = CGPointMake(g_last_pos.x + dx, g_last_pos.y + dy);
     if (pt.x < bounds.origin.x) pt.x = bounds.origin.x;
     if (pt.x > bounds.origin.x + bounds.size.width - 1) pt.x = bounds.origin.x + bounds.size.width - 1;
@@ -837,5 +914,522 @@ void ard_mac_key_event(uint32_t evdev_keycode, int pressed) {
         CGEventSetFlags(ev, g_mod_flags);
         CGEventPost(kCGHIDEventTap, ev);
         CFRelease(ev);
+    }
+}
+
+
+/* ===================== SCREENCAPTUREKIT SYSTEM AUDIO CAPTURE (macOS 13+) ===================== */
+
+static AudioDeviceID g_muted_audio_dev = kAudioObjectUnknown;
+static UInt32 g_prev_audio_mute = 0;
+static int g_audio_mute_active = 0;
+static int g_audio_mute_atexit = 0;
+
+static AudioDeviceID ard_mac_default_output_device(void) {
+    AudioDeviceID dev = kAudioObjectUnknown;
+    UInt32 size = sizeof(dev);
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, &dev) == noErr) {
+        return dev;
+    }
+    return kAudioObjectUnknown;
+}
+
+static void ard_mac_set_host_audio_mute(int mute) {
+    AudioDeviceID dev = ard_mac_default_output_device();
+    if (dev == kAudioObjectUnknown) return;
+
+    AudioObjectPropertyAddress muteAddr = {
+        kAudioDevicePropertyMute,
+        kAudioObjectPropertyScopeOutput,
+        kAudioObjectPropertyElementMain
+    };
+    if (!AudioObjectHasProperty(dev, &muteAddr)) return;
+
+    if (mute) {
+        if (!g_audio_mute_active) {
+            UInt32 prev = 0;
+            UInt32 sz = sizeof(prev);
+            AudioObjectGetPropertyData(dev, &muteAddr, 0, NULL, &sz, &prev);
+            g_muted_audio_dev = dev;
+            g_prev_audio_mute = prev;
+            g_audio_mute_active = 1;
+            if (!g_audio_mute_atexit) {
+                atexit(ard_mac_restore_audio_mute);
+                g_audio_mute_atexit = 1;
+            }
+        }
+        UInt32 val = 1;
+        AudioObjectSetPropertyData(dev, &muteAddr, 0, NULL, sizeof(val), &val);
+        NSLog(@"[ard-mac] Muted Mac default output device while streaming audio to tablet");
+    }
+}
+
+void ard_mac_restore_audio_mute(void) {
+    if (!g_audio_mute_active || g_muted_audio_dev == kAudioObjectUnknown) return;
+    AudioObjectPropertyAddress muteAddr = {
+        kAudioDevicePropertyMute,
+        kAudioObjectPropertyScopeOutput,
+        kAudioObjectPropertyElementMain
+    };
+    if (AudioObjectHasProperty(g_muted_audio_dev, &muteAddr)) {
+        UInt32 val = g_prev_audio_mute;
+        AudioObjectSetPropertyData(g_muted_audio_dev, &muteAddr, 0, NULL, sizeof(val), &val);
+        NSLog(@"[ard-mac] Restored Mac default output mute state (%u)", (unsigned)val);
+    }
+    g_audio_mute_active = 0;
+    g_muted_audio_dev = kAudioObjectUnknown;
+}
+
+#define ARD_MAC_AUDIO_FRAME_SAMPLES 480 /* 10ms @ 48kHz */
+#define ARD_MAC_AUDIO_CHANNELS 2
+
+@class ArdScAudioDelegate;
+
+typedef struct ArdMacAudio {
+    SCStream *sc_stream;
+    ArdScAudioDelegate *delegate;
+    dispatch_queue_t audio_queue;
+    ArdMacAudioCallback callback;
+    void *user_data;
+    _Atomic int stopping;
+    int muted_host;
+
+    int16_t accum[ARD_MAC_AUDIO_FRAME_SAMPLES * ARD_MAC_AUDIO_CHANNELS];
+    int accum_frames;
+} ArdMacAudio;
+
+static inline int16_t float_to_s16(float x) {
+    if (x > 1.0f) x = 1.0f;
+    if (x < -1.0f) x = -1.0f;
+    return (int16_t)(x * 32767.0f);
+}
+
+static void ard_mac_audio_push_frame(ArdMacAudio *a, int16_t l, int16_t r, uint64_t pts_us) {
+    int idx = a->accum_frames * 2;
+    a->accum[idx] = l;
+    a->accum[idx + 1] = r;
+    a->accum_frames++;
+    if (a->accum_frames >= ARD_MAC_AUDIO_FRAME_SAMPLES) {
+        if (a->callback && !atomic_load(&a->stopping)) {
+            a->callback(
+                a->user_data,
+                (const uint8_t *)a->accum,
+                ARD_MAC_AUDIO_FRAME_SAMPLES * ARD_MAC_AUDIO_CHANNELS * (int)sizeof(int16_t),
+                pts_us
+            );
+        }
+        a->accum_frames = 0;
+    }
+}
+
+@interface ArdScAudioDelegate : NSObject <SCStreamOutput, SCStreamDelegate>
+@property (nonatomic, assign) ArdMacAudio *owner;
+@end
+
+@implementation ArdScAudioDelegate
+
+- (void)stream:(SCStream *)stream
+didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+        ofType:(SCStreamOutputType)type {
+    if (@available(macOS 13.0, *)) {
+        if (type != SCStreamOutputTypeAudio || !self.owner) return;
+        ArdMacAudio *a = self.owner;
+        if (atomic_load(&a->stopping) || !sampleBuffer || !CMSampleBufferDataIsReady(sampleBuffer)) return;
+
+        CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
+        if (!fmt) return;
+        const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt);
+        if (!asbd || asbd->mFormatID != kAudioFormatLinearPCM) return;
+
+        CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+        uint64_t pts_us = CMTIME_IS_VALID(pts) ? (uint64_t)(CMTimeGetSeconds(pts) * 1000000.0) : 0;
+
+        char ablStorage[sizeof(AudioBufferList) + 4 * sizeof(AudioBuffer)];
+        AudioBufferList *abl = (AudioBufferList *)ablStorage;
+        CMBlockBufferRef blockBuf = NULL;
+        OSStatus st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            NULL,
+            abl,
+            sizeof(ablStorage),
+            kCFAllocatorDefault,
+            kCFAllocatorDefault,
+            kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            &blockBuf
+        );
+        if (st != noErr) {
+            if (blockBuf) CFRelease(blockBuf);
+            return;
+        }
+
+        int is_float = (asbd->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+        int is_non_interleaved = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+
+        if (is_float && is_non_interleaved && abl->mNumberBuffers >= 1) {
+            const float *left = (const float *)abl->mBuffers[0].mData;
+            const float *right = (abl->mNumberBuffers >= 2 && abl->mBuffers[1].mData)
+                ? (const float *)abl->mBuffers[1].mData
+                : left;
+            int frames = (int)(abl->mBuffers[0].mDataByteSize / sizeof(float));
+            if (left) {
+                for (int i = 0; i < frames; i++) {
+                    ard_mac_audio_push_frame(a, float_to_s16(left[i]), float_to_s16(right[i]), pts_us);
+                }
+            }
+        } else if (is_float && !is_non_interleaved && abl->mNumberBuffers >= 1 && abl->mBuffers[0].mData) {
+            const float *src = (const float *)abl->mBuffers[0].mData;
+            UInt32 ch = asbd->mChannelsPerFrame > 0 ? asbd->mChannelsPerFrame : 2;
+            int frames = (int)(abl->mBuffers[0].mDataByteSize / (sizeof(float) * ch));
+            for (int i = 0; i < frames; i++) {
+                float l = src[i * ch];
+                float r = (ch >= 2) ? src[i * ch + 1] : l;
+                ard_mac_audio_push_frame(a, float_to_s16(l), float_to_s16(r), pts_us);
+            }
+        } else if (!is_float && asbd->mBitsPerChannel == 16 && abl->mNumberBuffers >= 1 && abl->mBuffers[0].mData) {
+            const int16_t *src = (const int16_t *)abl->mBuffers[0].mData;
+            UInt32 ch = asbd->mChannelsPerFrame > 0 ? asbd->mChannelsPerFrame : 2;
+            int frames = (int)(abl->mBuffers[0].mDataByteSize / (sizeof(int16_t) * ch));
+            for (int i = 0; i < frames; i++) {
+                int16_t l = src[i * ch];
+                int16_t r = (ch >= 2) ? src[i * ch + 1] : l;
+                ard_mac_audio_push_frame(a, l, r, pts_us);
+            }
+        }
+
+        if (blockBuf) CFRelease(blockBuf);
+    }
+}
+
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    if (error) {
+        NSLog(@"[ard-mac] Audio SCStream stopped with error: %@", error);
+    }
+}
+
+@end
+
+ArdMacAudio *ard_mac_audio_create(
+    int sample_rate,
+    int channels,
+    int mute_host,
+    ArdMacAudioCallback cb,
+    void *user_data
+) {
+    @autoreleasepool {
+        if (@available(macOS 13.0, *)) {
+            __block SCDisplay *targetDisplay = nil;
+            __block NSError *contentErr = nil;
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+
+            [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *content, NSError *error) {
+                if (error) {
+                    contentErr = error;
+                } else {
+                    for (SCDisplay *d in content.displays) {
+                        if (g_virtual_display_id != 0 && d.displayID == g_virtual_display_id) {
+                            targetDisplay = d;
+                            break;
+                        }
+                    }
+                    if (!targetDisplay && content.displays.count > 0) {
+                        targetDisplay = content.displays.firstObject;
+                    }
+                }
+                dispatch_semaphore_signal(sem);
+            }];
+            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC));
+
+            if (!targetDisplay) {
+                NSLog(@"[ard-mac] Audio capture could not access SCDisplay (err=%@)", contentErr);
+                return NULL;
+            }
+
+            ArdMacAudio *a = (ArdMacAudio *)calloc(1, sizeof(ArdMacAudio));
+            if (!a) return NULL;
+            a->callback = cb;
+            a->user_data = user_data;
+            atomic_store(&a->stopping, 0);
+
+            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:targetDisplay excludingWindows:@[]];
+            SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+            /* Minimal video footprint; only audio output handler is attached */
+            cfg.width = 64;
+            cfg.height = 64;
+            cfg.minimumFrameInterval = CMTimeMake(1, 1);
+            cfg.capturesAudio = YES;
+            cfg.excludesCurrentProcessAudio = YES;
+            cfg.sampleRate = sample_rate > 0 ? sample_rate : 48000;
+            cfg.channelCount = channels > 0 ? channels : 2;
+
+            a->delegate = [[ArdScAudioDelegate alloc] init];
+            a->delegate.owner = a;
+            a->audio_queue = dispatch_queue_create("com.ard.mac.audio", DISPATCH_QUEUE_SERIAL);
+            a->sc_stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:a->delegate];
+
+            NSError *addErr = nil;
+            if (![a->sc_stream addStreamOutput:a->delegate
+                                          type:SCStreamOutputTypeAudio
+                            sampleHandlerQueue:a->audio_queue
+                                         error:&addErr]) {
+                NSLog(@"[ard-mac] addStreamOutput(Audio) failed: %@", addErr);
+                free(a);
+                return NULL;
+            }
+
+            __block NSError *startErr = nil;
+            dispatch_semaphore_t startSem = dispatch_semaphore_create(0);
+            [a->sc_stream startCaptureWithCompletionHandler:^(NSError *error) {
+                startErr = error;
+                dispatch_semaphore_signal(startSem);
+            }];
+            dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC));
+
+            if (startErr) {
+                NSLog(@"[ard-mac] Audio SCStream startCapture failed: %@", startErr);
+                free(a);
+                return NULL;
+            }
+
+            if (mute_host) {
+                ard_mac_set_host_audio_mute(1);
+                a->muted_host = 1;
+            }
+
+            NSLog(@"[ard-mac] ScreenCaptureKit system audio active (48kHz 2ch PCM16, mute_host=%d)", mute_host);
+            return a;
+        } else {
+            NSLog(@"[ard-mac] ScreenCaptureKit audio requires macOS 13.0+; skipping audio stream.");
+            return NULL;
+        }
+    }
+}
+
+void ard_mac_audio_destroy(ArdMacAudio *a) {
+    if (!a) return;
+    @autoreleasepool {
+        atomic_store(&a->stopping, 1);
+        if (a->sc_stream) {
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            [a->sc_stream stopCaptureWithCompletionHandler:^(NSError *error) {
+                dispatch_semaphore_signal(sem);
+            }];
+            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC));
+            a->sc_stream = nil;
+        }
+        if (a->delegate) {
+            a->delegate.owner = NULL;
+            a->delegate = nil;
+        }
+        a->audio_queue = nil;
+        if (a->muted_host) {
+            ard_mac_restore_audio_mute();
+        }
+        free(a);
+    }
+}
+
+/* ===================== NATIVE MACOS MENU BAR TRAY (NSStatusItem) ===================== */
+
+@interface ArdMacTrayDelegate : NSObject <NSApplicationDelegate>
+@property (nonatomic, strong) NSStatusItem *statusItem;
+@property (nonatomic, strong) NSMenuItem *statusMenuItem;
+@property (nonatomic, strong) NSMenuItem *pinMenuItem;
+@property (nonatomic, strong) NSMenuItem *hostInfoMenuItem;
+@property (nonatomic, strong) NSMenuItem *disconnectMenuItem;
+@property (nonatomic, copy) NSString *currentPin;
+@property (nonatomic, assign) ArdMacVoidCallback onDisconnect;
+@property (nonatomic, assign) void *disconnectCtx;
+- (void)applyStatus:(NSString *)status pin:(NSString *)pin hostInfo:(NSString *)hostInfo connected:(BOOL)connected;
+@end
+
+static ArdMacTrayDelegate *g_tray_delegate = nil;
+
+@implementation ArdMacTrayDelegate
+
+- (void)setupStatusItemWithStatus:(NSString *)status
+                              pin:(NSString *)pin
+                         hostInfo:(NSString *)hostInfo
+                        connected:(BOOL)connected {
+    self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+    NSStatusBarButton *btn = self.statusItem.button;
+    if (btn) {
+        NSImage *img = [NSImage imageWithSystemSymbolName:@"display.2" accessibilityDescription:@"ARD Host"];
+        if (img) {
+            img.template = YES;
+            btn.image = img;
+            btn.imagePosition = NSImageLeft;
+        } else {
+            btn.title = @"ARD";
+        }
+        btn.toolTip = @"ARD Remote Display Host";
+    }
+
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"ARD Host"];
+    menu.autoenablesItems = NO;
+
+    NSMenuItem *titleItem = [[NSMenuItem alloc] initWithTitle:@"ARD Remote Display Host" action:nil keyEquivalent:@""];
+    titleItem.enabled = NO;
+    [menu addItem:titleItem];
+
+    self.statusMenuItem = [[NSMenuItem alloc] initWithTitle:status action:nil keyEquivalent:@""];
+    self.statusMenuItem.enabled = NO;
+    [menu addItem:self.statusMenuItem];
+
+    self.pinMenuItem = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"Copy Wi-Fi PIN: %@", pin]
+                                                  action:@selector(copyPinAction:)
+                                           keyEquivalent:@"c"];
+    self.pinMenuItem.target = self;
+    [menu addItem:self.pinMenuItem];
+
+    self.hostInfoMenuItem = [[NSMenuItem alloc] initWithTitle:hostInfo action:nil keyEquivalent:@""];
+    self.hostInfoMenuItem.enabled = NO;
+    [menu addItem:self.hostInfoMenuItem];
+
+    NSMenuItem *vdispInfo = [[NSMenuItem alloc] initWithTitle:@"Virtual Display + USB ADB Reverse: Active" action:nil keyEquivalent:@""];
+    vdispInfo.enabled = NO;
+    [menu addItem:vdispInfo];
+
+    [menu addItem:[NSMenuItem separatorItem]];
+
+    self.disconnectMenuItem = [[NSMenuItem alloc] initWithTitle:@"Disconnect Active Tablet"
+                                                         action:@selector(disconnectAction:)
+                                                  keyEquivalent:@""];
+    self.disconnectMenuItem.target = self;
+    self.disconnectMenuItem.enabled = connected;
+    [menu addItem:self.disconnectMenuItem];
+
+    NSMenuItem *logItem = [[NSMenuItem alloc] initWithTitle:@"Open Log File"
+                                                     action:@selector(openLogAction:)
+                                              keyEquivalent:@"l"];
+    logItem.target = self;
+    [menu addItem:logItem];
+
+    NSMenuItem *permItem = [[NSMenuItem alloc] initWithTitle:@"Screen Recording Permissions…"
+                                                      action:@selector(openPermissionsAction:)
+                                               keyEquivalent:@""];
+    permItem.target = self;
+    [menu addItem:permItem];
+
+    [menu addItem:[NSMenuItem separatorItem]];
+
+    NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"Quit ARD Host"
+                                                      action:@selector(quitAction:)
+                                               keyEquivalent:@"q"];
+    quitItem.target = self;
+    [menu addItem:quitItem];
+
+    self.statusItem.menu = menu;
+    [self applyStatus:status pin:pin hostInfo:hostInfo connected:connected];
+}
+
+- (void)applyStatus:(NSString *)status pin:(NSString *)pin hostInfo:(NSString *)hostInfo connected:(BOOL)connected {
+    self.currentPin = pin;
+    self.statusMenuItem.title = status;
+    self.pinMenuItem.title = [NSString stringWithFormat:@"Copy Wi-Fi PIN: %@", pin];
+    self.hostInfoMenuItem.title = hostInfo;
+    self.disconnectMenuItem.enabled = connected;
+    NSStatusBarButton *btn = self.statusItem.button;
+    if (btn) {
+        NSString *sym = connected ? @"display.and.arrow.down" : @"display.2";
+        NSImage *img = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:@"ARD Host"];
+        if (!img) {
+            img = [NSImage imageWithSystemSymbolName:@"display.2" accessibilityDescription:@"ARD Host"];
+        }
+        if (img) {
+            img.template = YES;
+            btn.image = img;
+        }
+        btn.title = connected ? @" ●" : @"";
+        btn.toolTip = status;
+    }
+}
+
+- (void)copyPinAction:(id)sender {
+    if (self.currentPin.length > 0) {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        [pb setString:self.currentPin forType:NSPasteboardTypeString];
+    }
+}
+
+- (void)disconnectAction:(id)sender {
+    if (self.onDisconnect) {
+        self.onDisconnect(self.disconnectCtx);
+    }
+}
+
+- (void)openLogAction:(id)sender {
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/ard-host.log"];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+        [@"" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+    [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:path]];
+}
+
+- (void)openPermissionsAction:(id)sender {
+    NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"];
+    if (url) {
+        [[NSWorkspace sharedWorkspace] openURL:url];
+    }
+}
+
+- (void)quitAction:(id)sender {
+    ard_mac_restore_audio_mute();
+    ard_mac_destroy_virtual_display();
+    [NSApp terminate:nil];
+    _exit(0);
+}
+
+@end
+
+void ard_mac_tray_init_and_run(
+    const char *initial_status,
+    const char *initial_pin,
+    const char *initial_host_info,
+    int initially_connected,
+    ArdMacVoidCallback on_disconnect,
+    void *disconnect_ctx
+) {
+    @autoreleasepool {
+        NSApplication *app = [NSApplication sharedApplication];
+        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+
+        ArdMacTrayDelegate *del = [[ArdMacTrayDelegate alloc] init];
+        del.onDisconnect = on_disconnect;
+        del.disconnectCtx = disconnect_ctx;
+        g_tray_delegate = del;
+        [app setDelegate:del];
+
+        NSString *sStatus = initial_status ? [NSString stringWithUTF8String:initial_status] : @"Listening…";
+        NSString *sPin = initial_pin ? [NSString stringWithUTF8String:initial_pin] : @"----";
+        NSString *sInfo = initial_host_info ? [NSString stringWithUTF8String:initial_host_info] : @"ARD Host";
+        [del setupStatusItemWithStatus:sStatus pin:sPin hostInfo:sInfo connected:(initially_connected != 0)];
+
+        [app finishLaunching];
+        [app run];
+    }
+}
+
+void ard_mac_tray_update(
+    const char *status_line,
+    const char *pin,
+    const char *host_info,
+    int is_connected
+) {
+    @autoreleasepool {
+        NSString *sStatus = status_line ? [NSString stringWithUTF8String:status_line] : @"Listening…";
+        NSString *sPin = pin ? [NSString stringWithUTF8String:pin] : @"----";
+        NSString *sInfo = host_info ? [NSString stringWithUTF8String:host_info] : @"ARD Host";
+        BOOL conn = (is_connected != 0);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (g_tray_delegate) {
+                [g_tray_delegate applyStatus:sStatus pin:sPin hostInfo:sInfo connected:conn];
+            }
+        });
     }
 }

@@ -48,7 +48,7 @@ class AudioPlayer {
                     sampleRate,
                     channelMask,
                     AudioFormat.ENCODING_PCM_16BIT,
-                ).coerceAtLeast(480 * channels * 2 * 2)
+                ).coerceAtLeast(480 * channels * 2 * 4)
 
                 val at = AudioTrack.Builder()
                     .setAudioAttributes(
@@ -106,7 +106,13 @@ class AudioPlayer {
         if (data.isEmpty()) return
         synchronized(lock) {
             if (codecName.equals("pcm16", ignoreCase = true)) {
-                track?.write(data, 0, data.size, AudioTrack.WRITE_NON_BLOCKING)
+                val at = track ?: return
+                var off = 0
+                while (off < data.size) {
+                    val w = at.write(data, off, data.size - off, AudioTrack.WRITE_NON_BLOCKING)
+                    if (w <= 0) break
+                    off += w
+                }
                 return
             }
             val mc = codec ?: return

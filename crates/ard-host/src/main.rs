@@ -289,9 +289,42 @@ fn spawn_discovery_service(port: u16, host_id: String, host_name: String, output
         .ok();
 }
 
+#[cfg(target_os = "macos")]
+fn setup_macos_app_logging() {
+    use std::fs::OpenOptions;
+    use std::os::fd::IntoRawFd;
+    // When launched via Finder / Spotlight (.app bundle), stderr is not a TTY.
+    // Redirect stdout & stderr to ~/Library/Logs/ard-host.log so the Menu Bar "Open Log File" shows live logs.
+    if unsafe { libc::isatty(libc::STDERR_FILENO) } == 0 && std::env::var_os("ARD_NO_LOGFILE").is_none() {
+        if let Ok(home) = std::env::var("HOME") {
+            let log_dir = std::path::PathBuf::from(home).join("Library/Logs");
+            let _ = std::fs::create_dir_all(&log_dir);
+            let log_path = log_dir.join("ard-host.log");
+            if let Ok(file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+                let fd = file.into_raw_fd();
+                unsafe {
+                    libc::dup2(fd, libc::STDOUT_FILENO);
+                    libc::dup2(fd, libc::STDERR_FILENO);
+                    if fd > 2 {
+                        libc::close(fd);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn main() {
+    #[cfg(target_os = "macos")]
+    setup_macos_app_logging();
+
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    let args = Args::parse();
+
+    // Filter out macOS LaunchServices "-psn_..." process serial arguments before clap parses CLI flags
+    let filtered_args: Vec<String> = std::env::args()
+        .filter(|a| !a.starts_with("-psn_"))
+        .collect();
+    let args = Args::parse_from(filtered_args);
 
     let cfg = BackendConfig {
         output_name: args.output.clone(),
@@ -306,6 +339,16 @@ fn main() {
         !args.no_auth,
     ));
 
+    let bind_addr = format!("{}:{}", args.bind, args.port);
+    let listener = match TcpListener::bind(&bind_addr) {
+        Ok(l) => l,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            warn!("ARD host is already running on {bind_addr} (check the Menu Bar / Tray icon). Exiting duplicate instance.");
+            return;
+        }
+        Err(e) => panic!("Failed to bind {bind_addr}: {e}"),
+    };
+
     init_environment(&cfg);
 
     if !args.no_adb {
@@ -317,9 +360,6 @@ fn main() {
 
     let input = spawn_input(&cfg);
 
-    let bind_addr = format!("{}:{}", args.bind, args.port);
-    let listener = TcpListener::bind(&bind_addr)
-        .unwrap_or_else(|e| panic!("Failed to bind {bind_addr}: {e}"));
     info!(
         "ARD host listening on {} (os={}, output={})",
         bind_addr,
@@ -349,46 +389,63 @@ fn main() {
         TrayController::spawn(initial_tray, active_cancel.clone())
     };
 
-    for incoming in listener.incoming() {
-        let stream = match incoming {
-            Ok(s) => s,
-            Err(e) => {
-                warn!("Accept error: {e}");
-                continue;
-            }
-        };
-        let peer_addr = stream.peer_addr().ok();
-        let peer = peer_addr
-            .map(|a| a.to_string())
-            .unwrap_or_else(|| "unknown".into());
-        info!("Client connected from {peer}");
-
-        let session_cfg = cfg.clone();
-        let input_handle = input.clone();
-        let auth_ref = auth.clone();
-        let cancel_slot = active_cancel.clone();
-        let tray_ref = tray.clone();
-
-        thread::Builder::new()
-            .name(format!("session-{peer}"))
-            .spawn(move || {
-                if let Err(e) = handle_connection(
-                    stream,
-                    peer_addr,
-                    &peer,
-                    session_cfg,
-                    input_handle,
-                    auth_ref,
-                    cancel_slot,
-                    tray_ref,
-                ) {
-                    warn!("Session {peer} ended with error: {e}");
-                } else {
-                    info!("Session {peer} closed cleanly");
+    let run_server = move |tray_for_server: TrayController| {
+        for incoming in listener.incoming() {
+            let stream = match incoming {
+                Ok(s) => s,
+                Err(e) => {
+                    warn!("Accept error: {e}");
+                    continue;
                 }
-            })
-            .ok();
+            };
+            let peer_addr = stream.peer_addr().ok();
+            let peer = peer_addr
+                .map(|a| a.to_string())
+                .unwrap_or_else(|| "unknown".into());
+            info!("Client connected from {peer}");
+
+            let session_cfg = cfg.clone();
+            let input_handle = input.clone();
+            let auth_ref = auth.clone();
+            let cancel_slot = active_cancel.clone();
+            let tray_ref = tray_for_server.clone();
+
+            thread::Builder::new()
+                .name(format!("session-{peer}"))
+                .spawn(move || {
+                    if let Err(e) = handle_connection(
+                        stream,
+                        peer_addr,
+                        &peer,
+                        session_cfg,
+                        input_handle,
+                        auth_ref,
+                        cancel_slot,
+                        tray_ref,
+                    ) {
+                        warn!("Session {peer} ended with error: {e}");
+                    } else {
+                        info!("Session {peer} closed cleanly");
+                    }
+                })
+                .ok();
+        }
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        if !args.no_tray {
+            let tray_bg = tray.clone();
+            thread::Builder::new()
+                .name("ard-server".into())
+                .spawn(move || run_server(tray_bg))
+                .expect("failed to spawn ARD TCP server thread");
+            tray.run_main_loop();
+            return;
+        }
     }
+
+    run_server(tray);
 }
 
 fn send_msg(writer: &Arc<Mutex<TcpStream>>, msg: &Message) -> Result<(), String> {

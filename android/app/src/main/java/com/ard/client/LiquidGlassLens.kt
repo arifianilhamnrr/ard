@@ -1,39 +1,24 @@
 package com.ard.client
 
-import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color as AndroidColor
-import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RadialGradient
-import android.graphics.RectF
 import android.graphics.RenderEffect
 import android.graphics.RenderNode
 import android.graphics.RuntimeShader
 import android.graphics.Shader
-import android.hardware.Sensor
-import android.hardware.SensorEvent
-import android.hardware.SensorEventListener
-import android.hardware.SensorManager
 import android.os.Build
 import android.util.Log
-import android.view.Surface
-import androidx.annotation.DrawableRes
 import androidx.annotation.RequiresApi
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -50,24 +35,51 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
-import kotlin.math.sqrt
 
 /**
- * Real iOS 26 Liquid Glass 2.0 AGSL optical lens renderer for Jetpack Compose (API 33+),
- * faithfully modeled on QWEA0/Liquid-Glass-Android (MIT):
- *  - Real-time rounded-box SDF with 1.5px anti-aliased edge coverage
- *  - Inverse-power gravitational-lens bevel profile ((1 + 4t)^-p) compressing the rim
- *  - Physical RGB chromatic dispersion along the SDF outward normal
- *  - Touch-driven liquid magnification bubble + press response
- *  - Apple nonlinear vibrancy saturation curve + per-pixel adaptive tint
- *  - Dual-lobe directional specular rim highlight (30° / 210° + inner lit glow) driven by gravity sensor
+ * Glass material presets matching QWEA0/Liquid-Glass-Android & Remote-TV DESIGN.md §2.1.
+ */
+enum class GlassMaterialMode(
+    val blurScale: Float,
+    val dimAmount: Float,
+    val adaptiveTint: Boolean,
+    val baseTint: Color,
+    val specBoost: Float,
+) {
+    /** Regular: crisp optical blur (~6px dark / 14px light) + per-pixel luminance adaptive tint. */
+    REGULAR(
+        blurScale = 1.0f,
+        dimAmount = 0.0f,
+        adaptiveTint = true,
+        baseTint = Color(0x24FFFFFF),
+        specBoost = 1.0f,
+    ),
+
+    /** Clear: high-transparency lens for overlays over video / media. */
+    CLEAR(
+        blurScale = 0.35f,
+        dimAmount = 0.16f,
+        adaptiveTint = false,
+        baseTint = Color(0x14FFFFFF),
+        specBoost = 1.2f,
+    ),
+}
+
+/**
+ * True Liquid Glass 2.0 AGSL optical lens renderer (API 33+), aligned 1:1 with
+ * QWEA0/Liquid-Glass-Android (`GlassLensRenderer.kt`) and Remote-TV (`liquid_lens.frag`):
+ *  - Rounded-box SDF with 1.5px anti-aliased edge coverage
+ *  - Inverse-power gravitational-lens bevel profile ((1 + 4t)^-2) compressing the rim
+ *  - 160px inward optical refraction + 0.10 RGB chromatic dispersion
+ *  - Non-linear vibrancy saturation curve (140%)
+ *  - Per-pixel luminance-adaptive tint (Regular) or fixed subtle sheen + dim (Clear)
+ *  - Dual symmetric specular rim lobes (30° / 210°) + inner facing glow
+ *  - Touch-driven liquid press bulge + spring pressScale (0.95)
  */
 object LiquidGlassShaders {
     private const val TAG = "ArdLiquidGlass"
@@ -84,6 +96,7 @@ object LiquidGlassShaders {
         shaderBroken = true
     }
 
+    // Fixed top-left 30° world light (matching Remote-TV DESIGN.md §2 & §10)
     const val DEFAULT_LIGHT_X = 0.866f
     const val DEFAULT_LIGHT_Y = 0.500f
 
@@ -93,7 +106,6 @@ object LiquidGlassShaders {
         uniform float2 viewSize;
         uniform float4 shape1;
         uniform float4 radii1;
-        uniform float  rimSoft;
         uniform float  bevel;
         uniform float  refractPx;
         uniform float  falloff;
@@ -129,7 +141,7 @@ object LiquidGlassShaders {
             }
             float d = lensSDF(p);
 
-            // 1.5px anti-aliased SDF coverage; outside shape is fully transparent
+            // 1.5px anti-aliased SDF coverage; outside shape is completely transparent
             float cov = clamp(0.5 - d / 1.5, 0.0, 1.0);
             if (cov <= 0.004) {
                 return half4(0.0);
@@ -141,13 +153,9 @@ object LiquidGlassShaders {
                 lensSDF(p + float2(0.0, 1.0)) - lensSDF(p - float2(0.0, 1.0))
             );
             float nLen = length(n);
-            if (nLen > 0.0001) {
-                n = n / nLen;
-            } else {
-                n = float2(0.0, -1.0);
-            }
+            n = (nLen > 0.0001) ? (n / nLen) : float2(0.0, -1.0);
 
-            // Gravitational-lens inverse-power bevel profile (iOS 26 compressed rim ring)
+            // Gravitational-lens inverse-power bevel profile (iOS 26 compressed rim mirror)
             float t = clamp(-d / max(bevel, 1.0), 0.0, 1.0);
             float edge = 1.0 - t;
             float slope;
@@ -158,18 +166,18 @@ object LiquidGlassShaders {
                 slope = edge * edge;
             }
 
-            // Inward optical refraction along normal (matching iOS 26)
-            float refr = refractPx * (1.0 + 0.55 * press);
-            float2 offset = n * (-1.0 * slope * refr);
+            // Inward refraction along normal + press boost (+60%)
+            float refr = refractPx * (1.0 + 0.6 * press);
+            float2 offset = -n * (slope * refr);
 
-            // Touch-driven liquid magnification bubble under finger
+            // Touch-driven liquid magnification bulge under finger
             if (touchAmp > 0.001) {
                 float2 tp = p - touchPos;
                 float tr = length(tp);
                 float sigma = max(max(shape1.z, shape1.w), 1.0);
                 float bump = touchAmp * exp(-(tr * tr) / (sigma * sigma * 0.30));
                 if (tr > 1.0) {
-                    offset -= (tp / tr) * (bump * refr * 0.45);
+                    offset -= (tp / tr) * (bump * refr * 0.5);
                 }
             }
 
@@ -178,29 +186,13 @@ object LiquidGlassShaders {
             float2 cG = clamp(coord + offset, sampleLo, sampleHi);
             float2 cB = clamp(coord + offset * (1.0 + dispersion * slope), sampleLo, sampleHi);
 
-            float3 col;
-            if (rimSoft > 0.01 && slope > 0.001) {
-                float2 sm = n * (rimSoft * slope);
-                float2 cR1 = clamp(cR - sm, sampleLo, sampleHi);
-                float2 cR2 = clamp(cR + sm, sampleLo, sampleHi);
-                float2 cG1 = clamp(cG - sm, sampleLo, sampleHi);
-                float2 cG2 = clamp(cG + sm, sampleLo, sampleHi);
-                float2 cB1 = clamp(cB - sm, sampleLo, sampleHi);
-                float2 cB2 = clamp(cB + sm, sampleLo, sampleHi);
-                col = float3(
-                    (content.eval(cR).r + content.eval(cR1).r + content.eval(cR2).r) / 3.0,
-                    (content.eval(cG).g + content.eval(cG1).g + content.eval(cG2).g) / 3.0,
-                    (content.eval(cB).b + content.eval(cB1).b + content.eval(cB2).b) / 3.0
-                );
-            } else {
-                col = float3(
-                    content.eval(cR).r,
-                    content.eval(cG).g,
-                    content.eval(cB).b
-                );
-            }
+            float3 col = float3(
+                content.eval(cR).r,
+                content.eval(cG).g,
+                content.eval(cB).b
+            );
 
-            // Nonlinear Apple vibrancy saturation curve (protects highlights & already-vivid hues)
+            // Nonlinear vibrancy saturation curve (boosts muted hues, protects highlights)
             float lum = dot(col, float3(0.2126, 0.7152, 0.0722));
             if (satFactor <= 1.0) {
                 col = mix(float3(lum), col, satFactor);
@@ -212,7 +204,7 @@ object LiquidGlassShaders {
                 col = clamp(mix(float3(lum), col, amount), float3(0.0), float3(1.0));
             }
 
-            // Per-pixel adaptive tint or explicit frosted tint + subtle readability dim
+            // Per-pixel adaptive tint (Regular) or fixed tint (Clear) + Clear dimming layer
             if (adaptiveTint > 0.5) {
                 float lumT = dot(col, float3(0.2126, 0.7152, 0.0722));
                 float e = smoothstep(0.35, 0.75, lumT);
@@ -222,25 +214,25 @@ object LiquidGlassShaders {
             }
             col = col * (1.0 - dimAmount);
 
-            // Colored optical medium (absorption + subtle cool scatter before surface reflection)
+            // Colored optical medium (absorption + scatter before surface reflection)
             if (glassTint.a > 0.002) {
                 float lumTint = dot(col, float3(0.2126, 0.7152, 0.0722));
-                float3 absorbed = col * mix(float3(1.0), glassTint.rgb, 0.80);
-                float3 scattered = glassTint.rgb * (0.36 * (1.0 - lumTint));
+                float3 absorbed = col * mix(float3(1.0), glassTint.rgb, 0.85);
+                float3 scattered = glassTint.rgb * (0.38 * (1.0 - lumTint));
                 col = mix(col, clamp(absorbed + scattered, float3(0.0), float3(1.0)), glassTint.a);
             }
 
-            // Dual-lobe directional specular highlight (30° lit side + 210° internal reflection)
+            // Dual symmetric specular rim lobes (30° lit side + 210° internal reflection)
             float facing = dot(n, -lightDir);
             float lobeF = pow(max(facing, 0.0), 4.5);
             float lobeB = pow(max(-facing, 0.0), 4.5);
 
-            float bandW = clamp(bevel * 0.30, 2.0, rimBandMax);
+            float bandW = clamp(bevel * 0.3, 2.0, rimBandMax);
             float glowIn = clamp((-d - 1.0) / 2.0, 0.0, 1.0);
             float glow = glowIn * pow(clamp(1.0 - (-d - 3.0) / bandW, 0.0, 1.0), 1.5) * cov;
             float hair = clamp(1.0 - abs(d + 1.0) / 2.0, 0.0, 1.0) * cov;
-            float spec = (hair * 0.78 * (lobeF + lobeB) + glow * 0.14 * lobeF)
-                         * specStrength * (1.0 - 0.30 * press);
+            float spec = (hair * 0.70 * (lobeF + lobeB) + glow * 0.10 * lobeF)
+                         * specStrength * (1.0 - 0.35 * press);
             col += float3(spec);
 
             col = clamp(col, float3(0.0), float3(1.0));
@@ -257,11 +249,7 @@ class LiquidBackdropState(
         private set
     var heightPx: Int = 0
         private set
-    private var recordedBitmap: Bitmap? = null
     private var recordedDark: Boolean = isDark
-    var lightX by mutableFloatStateOf(LiquidGlassShaders.DEFAULT_LIGHT_X)
-    var lightY by mutableFloatStateOf(LiquidGlassShaders.DEFAULT_LIGHT_Y)
-    var revision by mutableIntStateOf(0)
 
     val backdropNode: Any? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         RenderNode("ArdLiquidBackdrop")
@@ -270,20 +258,19 @@ class LiquidBackdropState(
     }
 
     @RequiresApi(Build.VERSION_CODES.Q)
-    fun ensureRecorded(width: Int, height: Int, bitmap: Bitmap?, isDark: Boolean): RenderNode? {
+    fun ensureRecorded(width: Int, height: Int, isDark: Boolean): RenderNode? {
         val node = backdropNode as? RenderNode ?: return null
         if (width <= 0 || height <= 0) return null
-        if (widthPx == width && heightPx == height && recordedBitmap === bitmap && recordedDark == isDark && node.hasDisplayList()) {
+        if (widthPx == width && heightPx == height && recordedDark == isDark && node.hasDisplayList()) {
             return node
         }
         widthPx = width
         heightPx = height
-        recordedBitmap = bitmap
         recordedDark = isDark
         node.setPosition(0, 0, width, height)
         val c: Canvas = node.beginRecording(width, height)
         try {
-            drawCrispBackdropContent(c, width.toFloat(), height.toFloat(), bitmap, isDark)
+            drawOrganicAmbientBackdrop(c, width.toFloat(), height.toFloat(), isDark)
         } finally {
             node.endRecording()
         }
@@ -294,193 +281,84 @@ class LiquidBackdropState(
 val LocalLiquidBackdrop = compositionLocalOf<LiquidBackdropState?> { null }
 
 /**
- * Draws the crisp, luminous cool sapphire-blue & glacial-teal scenic backdrop + sculpted
- * architectural light spheres (modeled directly on QWEA0/Liquid-Glass-Android's showcase)
- * so real AGSL SDF refraction, rim compression, and RGB chromatic dispersion read vividly.
+ * Rich, high-detail organic ambient backdrop ported directly from Remote-TV (`AmbientBackdrop`)
+ * so every Liquid Glass bevel visibly bends luminous orbs & crisp architectural curves.
+ * "Refraction is invisible over a flat colour or a smooth gradient." (DESIGN.md §1)
  */
-internal fun drawCrispBackdropContent(
+internal fun drawOrganicAmbientBackdrop(
     canvas: Canvas,
     w: Float,
     h: Float,
-    bitmap: Bitmap?,
     isDark: Boolean,
 ) {
-    val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        shader = LinearGradient(
-            0f, 0f, w * 0.45f, h,
-            if (isDark) intArrayOf(0xFF0A2458.toInt(), 0xFF123A7E.toInt(), 0xFF174B94.toInt())
-            else intArrayOf(0xFFD5E6FA.toInt(), 0xFFB8D4F4.toInt(), 0xFF94BCE8.toInt()),
-            floatArrayOf(0f, 0.50f, 1f),
-            Shader.TileMode.CLAMP,
-        )
+    // 1. Living Room Night (#0B0B0E) or Paper Mist (#EEF0F4) base canvas
+    val basePaint = Paint().apply {
+        color = if (isDark) 0xFF0B0B0E.toInt() else 0xFFEEF0F4.toInt()
     }
-    canvas.drawRect(0f, 0f, w, h, bgPaint)
+    canvas.drawRect(0f, 0f, w, h, basePaint)
 
-    if (bitmap != null && !bitmap.isRecycled) {
-        val bw = bitmap.width.toFloat()
-        val bh = bitmap.height.toFloat()
-        val scale = maxOf(w / bw, h / bh)
-        val dw = bw * scale
-        val dh = bh * scale
-        val left = (w - dw) * 0.5f
-        val top = (h - dh) * 0.5f
-        val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
-            alpha = if (isDark) 175 else 210
+    val longest = maxOf(w, h)
+
+    // 2. Luminous organic orbs (Signal Blue, Link Green, Amber, Deep Cobalt)
+    data class Orb(val cx: Float, val cy: Float, val r: Float, val color: Int)
+    val orbs = listOf(
+        Orb(w * 0.20f, h * 0.22f, longest * 0.44f, if (isDark) 0x854A8FE7.toInt() else 0x6E4A8FE7.toInt()),
+        Orb(w * 0.82f, h * 0.30f, longest * 0.38f, if (isDark) 0x6E3FB37F.toInt() else 0x5A3FB37F.toInt()),
+        Orb(w * 0.36f, h * 0.78f, longest * 0.42f, if (isDark) 0x5AE0A43A.toInt() else 0x45E0A43A.toInt()),
+        Orb(w * 0.76f, h * 0.82f, longest * 0.36f, if (isDark) 0x7A2E5A9E.toInt() else 0x5E8AB4F8.toInt()),
+    )
+
+    for (orb in orbs) {
+        val transparent = orb.color and 0x00FFFFFF
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = RadialGradient(
+                orb.cx, orb.cy, orb.r,
+                intArrayOf(orb.color, transparent),
+                floatArrayOf(0f, 1f),
+                Shader.TileMode.CLAMP,
+            )
         }
-        canvas.drawBitmap(bitmap, null, RectF(left, top, left + dw, top + dh), bmpPaint)
+        canvas.drawCircle(orb.cx, orb.cy, orb.r, paint)
     }
 
-    // Luminous sculpted cobalt-sapphire sphere (upper-right, crisp edge so glass rims bend it dramatically)
-    val r1 = maxOf(w, h) * 0.46f
-    val cx1 = w * 0.72f
-    val cy1 = h * 0.28f
-    val sphere1 = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    // 3. Sculpted luminous focus spheres (gives crisp optical edges that refract dramatically on glass rims)
+    val discPaint1 = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         shader = RadialGradient(
-            cx1 - r1 * 0.25f, cy1 - r1 * 0.22f, r1 * 1.15f,
-            if (isDark) intArrayOf(0xE063A4F5.toInt(), 0xCC2C6FD1.toInt(), 0xAA133B82.toInt())
-            else intArrayOf(0xEB8BC1FA.toInt(), 0xD44C8CE0.toInt(), 0xB82A67BA.toInt()),
-            floatArrayOf(0f, 0.58f, 1f),
+            w * 0.70f, h * 0.22f, longest * 0.24f,
+            if (isDark) intArrayOf(0x665EA8FF, 0x332A65B8, 0x00102038)
+            else intArrayOf(0x755EA8FF, 0x3A2A65B8, 0x0090B8E8),
+            floatArrayOf(0f, 0.72f, 1f),
             Shader.TileMode.CLAMP,
         )
     }
-    canvas.drawCircle(cx1, cy1, r1, sphere1)
+    canvas.drawCircle(w * 0.72f, h * 0.24f, longest * 0.20f, discPaint1)
 
-    val rim1 = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = maxOf(w, h) * 0.0055f
-        color = if (isDark) 0x80BFE0FF.toInt() else 0xB8FFFFFF.toInt()
+        strokeWidth = (longest * 0.0022f).coerceIn(2f, 4.5f)
+        color = if (isDark) 0x38FFFFFF else 0x30000000
     }
-    canvas.drawCircle(cx1, cy1, r1, rim1)
+    canvas.drawCircle(w * 0.72f, h * 0.24f, longest * 0.20f, ringPaint)
+    canvas.drawCircle(w * 0.22f, h * 0.76f, longest * 0.24f, ringPaint)
 
-    // Sculpted glacial aqua-teal sphere (lower-left, matching QWEA0/Liquid-Glass-Android calm contrast)
-    val r2 = maxOf(w, h) * 0.44f
-    val cx2 = w * 0.16f
-    val cy2 = h * 0.84f
-    val sphere2 = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        shader = RadialGradient(
-            cx2 + r2 * 0.18f, cy2 - r2 * 0.24f, r2 * 1.1f,
-            if (isDark) intArrayOf(0xE041C7C4.toInt(), 0xCC229A9F.toInt(), 0xB011576C.toInt())
-            else intArrayOf(0xEB6CDCD6.toInt(), 0xCC3CB3B8.toInt(), 0xB0258194.toInt()),
-            floatArrayOf(0f, 0.60f, 1f),
-            Shader.TileMode.CLAMP,
-        )
-    }
-    canvas.drawCircle(cx2, cy2, r2, sphere2)
-
-    val rim2 = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    // 4. Crisp architectural bezier horizon arcs (exact Remote-TV AmbientBackdrop)
+    val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = maxOf(w, h) * 0.005f
-        color = if (isDark) 0x7AB8FAFC.toInt() else 0xB0F0FFFF.toInt()
+        strokeWidth = (longest * 0.0016f).coerceIn(1.5f, 3.0f)
+        color = if (isDark) 0x26FFFFFF else 0x20000000
     }
-    canvas.drawCircle(cx2, cy2, r2, rim2)
-
-    // Soft silver-blue atmospheric arc across top-left for left rail glass refraction
-    val r3 = maxOf(w, h) * 0.30f
-    val cx3 = w * 0.08f
-    val cy3 = h * 0.14f
-    val sphere3 = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        shader = RadialGradient(
-            cx3, cy3, r3,
-            if (isDark) intArrayOf(0xA64B89D9.toInt(), 0x55225699.toInt(), 0x00102A54)
-            else intArrayOf(0xB8FFFFFF.toInt(), 0x66A9CEF4.toInt(), 0x008BB8E6),
-            floatArrayOf(0f, 0.55f, 1f),
-            Shader.TileMode.CLAMP,
-        )
-    }
-    canvas.drawCircle(cx3, cy3, r3, sphere3)
-
-    // Subtle crisp glass horizon band so cards at every scroll position cross rich contrast edges
-    val bandPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = maxOf(w, h) * 0.0035f
-        color = if (isDark) 0x45A8D4FF else 0x70FFFFFF
-    }
-    canvas.drawCircle(w * 0.45f, h * 0.55f, maxOf(w, h) * 0.34f, bandPaint)
-}
-
-/**
- * Gravity-sensor light direction controller (ported from QWEA0/Liquid-Glass-Android LightSourceController)
- * so tilting the tablet subtly shifts the iOS 26 dual-lobe specular glass rim highlights.
- */
-@Composable
-fun BindLiquidLightSensor(state: LiquidBackdropState) {
-    val context = LocalContext.current
-    DisposableEffect(context, state) {
-        val sm = context.applicationContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-        val sensor = sm?.getDefaultSensor(Sensor.TYPE_GRAVITY)
-            ?: sm?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
-        if (sm == null || sensor == null) {
-            onDispose { }
-        } else {
-            var curX = LiquidGlassShaders.DEFAULT_LIGHT_X
-            var curY = LiquidGlassShaders.DEFAULT_LIGHT_Y
-            var lastX = curX
-            var lastY = curY
-            val listener = object : SensorEventListener {
-                override fun onSensorChanged(event: SensorEvent) {
-                    val gx = event.values[0]
-                    val gy = event.values[1]
-                    val rot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        runCatching { context.display.rotation }.getOrNull() ?: Surface.ROTATION_0
-                    } else {
-                        Surface.ROTATION_0
-                    }
-                    val ux: Float
-                    val uy: Float
-                    when (rot) {
-                        Surface.ROTATION_90 -> { ux = -gy; uy = gx }
-                        Surface.ROTATION_180 -> { ux = -gx; uy = -gy }
-                        Surface.ROTATION_270 -> { ux = gy; uy = -gx }
-                        else -> { ux = gx; uy = gy }
-                    }
-                    val planar = sqrt(ux * ux + uy * uy)
-                    val tilt = (planar / SensorManager.GRAVITY_EARTH).coerceIn(0f, 1f)
-                    var tx = LiquidGlassShaders.DEFAULT_LIGHT_X
-                    var ty = LiquidGlassShaders.DEFAULT_LIGHT_Y
-                    if (planar > 0.5f) {
-                        val inv = 1f / planar
-                        val sx = -ux * inv
-                        val sy = uy * inv
-                        tx = sx * tilt + LiquidGlassShaders.DEFAULT_LIGHT_X * (1f - tilt)
-                        ty = sy * tilt + LiquidGlassShaders.DEFAULT_LIGHT_Y * (1f - tilt)
-                    }
-                    val len = sqrt(tx * tx + ty * ty)
-                    if (len > 1e-4f) {
-                        tx /= len
-                        ty /= len
-                    }
-                    curX += (tx - curX) * 0.14f
-                    curY += (ty - curY) * 0.14f
-                    val nLen = sqrt(curX * curX + curY * curY)
-                    if (nLen > 1e-4f) {
-                        curX /= nLen
-                        curY /= nLen
-                    }
-                    if (abs(curX - lastX) > 0.012f || abs(curY - lastY) > 0.012f) {
-                        lastX = curX
-                        lastY = curY
-                        state.lightX = (curX * 100f).roundToInt() / 100f
-                        state.lightY = (curY * 100f).roundToInt() / 100f
-                    }
-                }
-
-                override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
-            }
-            sm.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_UI)
-            onDispose {
-                sm.unregisterListener(listener)
-            }
+    for (i in 0 until 6) {
+        val y = h * (0.14f + i * 0.145f)
+        val path = Path().apply {
+            moveTo(-40f, y)
+            quadTo(
+                w * 0.5f,
+                y + if (i % 2 == 0) -longest * 0.045f else longest * 0.045f,
+                w + 40f,
+                y - longest * 0.015f,
+            )
         }
-    }
-}
-
-@Composable
-fun rememberDecodedSceneryBitmap(@DrawableRes resId: Int): Bitmap? {
-    val context = LocalContext.current
-    return remember(resId) {
-        runCatching {
-            BitmapFactory.decodeResource(context.resources, resId)
-        }.getOrNull()
+        canvas.drawPath(path, linePaint)
     }
 }
 
@@ -492,27 +370,25 @@ private class ComposeLensNodeHolder {
 }
 
 /**
- * Applies the real QWEA0/Liquid-Glass-Android AGSL optical lens shader behind a Compose surface
- * by sampling [LocalLiquidBackdrop]'s hardware [RenderNode] at this node's live root position.
+ * Applies the authentic QWEA0/Liquid-Glass-Android + Remote-TV AGSL optical lens pipeline
+ * behind a Compose surface by sampling [LocalLiquidBackdrop]'s hardware [RenderNode].
  *
- * Includes:
- * - Adaptive bevel/refraction scaling for both small pills and large cards
- * - Real gravitational-lens rim refraction + physical RGB dispersion
- * - Dual-lobe specular edge highlight reacting to device tilt
- * - Optional interactive touch liquid bubble + gentle press scale
+ * Uses exact reference optical calibration:
+ * - Blur radius: `(isLight ? 12 : 4) + 0.0625 * 32` px × `material.blurScale` (~6px Dark Regular)
+ * - Bevel: 48px (clamped to 0.30 × shortSide)
+ * - Refraction: 160px inward (clamped to 0.70 × shortSide, quadratic scale below 110dp)
+ * - Falloff: 2.0 (gravitational-lens inverse-power)
+ * - Dispersion: 0.10, Saturation: 1.40
  */
 fun Modifier.liquidGlassLens(
     cornerRadius: Dp,
-    blurRadius: Dp = 14.dp,
-    bevelWidthDp: Dp = 22.dp,
-    refractionHeightDp: Dp = 44.dp,
-    dispersion: Float = 0.14f,
-    specStrength: Float = 1.0f,
+    material: GlassMaterialMode = GlassMaterialMode.REGULAR,
+    blurAmount: Float = 0.0625f,
+    bevelPx: Float = 48f,
+    refractionPx: Float = 160f,
+    dispersion: Float = 0.10f,
     glassTint: Color = Color.Transparent,
-    tintColor: Color = Color.Transparent,
-    adaptiveTint: Boolean = true,
-    dimAmount: Float = 0.0f,
-    saturation: Float = 1.24f,
+    saturation: Float = 1.40f,
     interactive: Boolean = false,
     interactionSource: MutableInteractionSource? = null,
 ): Modifier = composed {
@@ -531,14 +407,14 @@ fun Modifier.liquidGlassLens(
     val isPressed = interactive && (pointerDown || pressedFromSource)
     val pressAnim by animateFloatAsState(
         targetValue = if (isPressed) 1f else 0f,
-        animationSpec = spring(dampingRatio = 0.72f, stiffness = 420f),
+        animationSpec = spring(dampingRatio = 0.75f, stiffness = 400f),
         label = "liquidPress",
     )
 
     val scaleMod = if (interactive) {
         Modifier
             .graphicsLayer {
-                val s = 1f - 0.025f * pressAnim
+                val s = 1f - 0.05f * pressAnim // Exact pressScale = 0.95 from DESIGN.md
                 scaleX = s
                 scaleY = s
             }
@@ -558,16 +434,13 @@ fun Modifier.liquidGlassLens(
         Modifier
     }
 
-    val blurPx = with(density) { blurRadius.toPx() }
     val cornerPx = with(density) { cornerRadius.toPx() }
-    val rawBevelPx = with(density) { bevelWidthDp.toPx() }
-    val rawRefractPx = with(density) { refractionHeightDp.toPx() }
     val smallRefPx = with(density) { 110.dp.toPx() }
+    val isOverLight = !backdrop.isDark
 
-    // Subscribe to live light angle & backdrop revision
-    val lightX = backdrop.lightX
-    val lightY = backdrop.lightY
-    val backdropRev = backdrop.revision
+    // Exact QWEA0/Remote-TV blur formula: (overLight ? 12 : 4) + blurAmount * 32, scaled by material
+    val blurPx = (((if (isOverLight) 12f else 4f) + blurAmount * 32f) * material.blurScale)
+        .coerceIn(0f, 40f)
 
     this
         .then(scaleMod)
@@ -575,7 +448,6 @@ fun Modifier.liquidGlassLens(
             posInRoot = coords.positionInRoot()
         }
         .drawBehind {
-            // Subscribe to live light angle & backdrop revision
             val w = size.width.roundToInt()
             val h = size.height.roundToInt()
             if (w <= 2 || h <= 2 || backdrop.widthPx <= 0 || backdrop.heightPx <= 0) return@drawBehind
@@ -584,22 +456,31 @@ fun Modifier.liquidGlassLens(
 
             val shortSide = min(w, h).toFloat()
             val effCorner = min(cornerPx, shortSide * 0.5f)
-            // Exact adaptiveLensScale policy from QWEA0/Liquid-Glass-Android
-            val effBevel = min(rawBevelPx, shortSide * 0.30f).coerceAtLeast(6f)
-            val smallScale = min(1f, shortSide / smallRefPx)
-            val effRefract = min(rawRefractPx * smallScale, shortSide * 0.68f)
-            val rimBandMax = min(with(density) { 6.dp.toPx() }, shortSide * 0.06f).coerceAtLeast(2f)
-            val margin = (blurPx * 2.2f).roundToInt().coerceIn(8, 72)
+
+            // Exact adaptiveLensScale policy from QWEA0/Liquid-Glass-Android (LiquidGlassView.kt)
+            val effBevel = min(bevelPx, shortSide * 0.30f).coerceAtLeast(6f)
+            val smallRatio = min(1f, shortSide / smallRefPx)
+            val effRefract = min(refractionPx * smallRatio * smallRatio, shortSide * 0.70f)
+            val rimBandMax = min(6f, shortSide * 0.05f).coerceAtLeast(2f)
+            val margin = (blurPx * 2.5f).roundToInt().coerceIn(8, 48)
 
             val recW = w + 2 * margin
             val recH = h + 2 * margin
-            val pressQ = (pressAnim * 50f).roundToInt() / 50f
-            val txQ = if (pressQ > 0.01f) (touchLocal.x / 4f).roundToInt() * 4f else w * 0.5f
-            val tyQ = if (pressQ > 0.01f) (touchLocal.y / 4f).roundToInt() * 4f else h * 0.5f
+            val pressQ = (pressAnim * 100f).roundToInt() / 100f
+            val txQ = if (pressQ > 0.01f) (touchLocal.x / 2f).roundToInt() * 2f else w * 0.5f
+            val tyQ = if (pressQ > 0.01f) (touchLocal.y / 2f).roundToInt() * 2f else h * 0.5f
 
-            val effectKey = "$w:$h:$margin:${effCorner.roundToInt()}:${blurPx.roundToInt()}:" +
-                "${lightX}:${lightY}:${pressQ}:${txQ.roundToInt()}:${tyQ.roundToInt()}:" +
-                "${glassTint.toArgb()}:${tintColor.toArgb()}:${adaptiveTint}:${dimAmount}:${specStrength}"
+            val tintCol = if (material.adaptiveTint) {
+                Color.Transparent
+            } else if (isOverLight) {
+                Color(0x33000000)
+            } else {
+                material.baseTint
+            }
+
+            val effectKey = "$w:$h:$margin:${effCorner.roundToInt()}:${(blurPx * 2).roundToInt()}:" +
+                "${pressQ}:${txQ.roundToInt()}:${tyQ.roundToInt()}:" +
+                "${glassTint.toArgb()}:${tintCol.toArgb()}:${material.name}"
 
             if (holder.lastEffectKey != effectKey) {
                 try {
@@ -610,18 +491,21 @@ fun Modifier.liquidGlassLens(
                     sh.setFloatUniform("viewSize", w.toFloat(), h.toFloat())
                     sh.setFloatUniform("shape1", w * 0.5f, h * 0.5f, w * 0.5f, h * 0.5f)
                     sh.setFloatUniform("radii1", effCorner, effCorner, effCorner, effCorner)
-                    sh.setFloatUniform("rimSoft", 2.2f)
                     sh.setFloatUniform("bevel", effBevel)
                     sh.setFloatUniform("refractPx", effRefract)
                     sh.setFloatUniform("falloff", 2.0f)
                     sh.setFloatUniform("sampleLo", margin + 1f, margin + 1f)
                     sh.setFloatUniform("sampleHi", margin + w - 1f, margin + h - 1f)
                     sh.setFloatUniform("dispersion", dispersion)
-                    sh.setFloatUniform("lightDir", lightX, lightY)
-                    sh.setFloatUniform("specStrength", specStrength)
+                    sh.setFloatUniform(
+                        "lightDir",
+                        LiquidGlassShaders.DEFAULT_LIGHT_X,
+                        LiquidGlassShaders.DEFAULT_LIGHT_Y,
+                    )
+                    sh.setFloatUniform("specStrength", material.specBoost)
                     sh.setFloatUniform("rimBandMax", rimBandMax)
 
-                    val tc = tintColor.toArgb()
+                    val tc = tintCol.toArgb()
                     sh.setFloatUniform(
                         "tintColor",
                         AndroidColor.red(tc) / 255f,
@@ -629,7 +513,7 @@ fun Modifier.liquidGlassLens(
                         AndroidColor.blue(tc) / 255f,
                         AndroidColor.alpha(tc) / 255f,
                     )
-                    sh.setFloatUniform("adaptiveTint", if (adaptiveTint) 1f else 0f)
+                    sh.setFloatUniform("adaptiveTint", if (material.adaptiveTint) 1f else 0f)
 
                     val gc = glassTint.toArgb()
                     sh.setFloatUniform(
@@ -639,11 +523,11 @@ fun Modifier.liquidGlassLens(
                         AndroidColor.blue(gc) / 255f,
                         AndroidColor.alpha(gc) / 255f,
                     )
-                    sh.setFloatUniform("dimAmount", dimAmount)
+                    sh.setFloatUniform("dimAmount", material.dimAmount)
                     sh.setFloatUniform("satFactor", saturation)
                     sh.setFloatUniform("press", pressQ)
                     sh.setFloatUniform("touchPos", txQ, tyQ)
-                    sh.setFloatUniform("touchAmp", pressQ * 0.85f)
+                    sh.setFloatUniform("touchAmp", pressQ)
 
                     val lensEffect = RenderEffect.createRuntimeShaderEffect(sh, "content")
                     val chained = if (blurPx > 0.5f) {
@@ -662,14 +546,10 @@ fun Modifier.liquidGlassLens(
                 }
             }
 
-            // Use backdropRev so Compose redraws when backdrop resizes/theme flips
-            if (backdropRev < 0) return@drawBehind
-
             val node = holder.renderNode
             node.setPosition(-margin, -margin, w + margin, h + margin)
             val recCanvas = node.beginRecording(recW, recH)
             try {
-                // Clamp backdrop origin when inside dialogs whose root origin starts at (0,0)
                 val ox = posInRoot.x.coerceIn(0f, (backdrop.widthPx - w).coerceAtLeast(0).toFloat())
                 val oy = posInRoot.y.coerceIn(0f, (backdrop.heightPx - h).coerceAtLeast(0).toFloat())
                 recCanvas.translate(margin - ox, margin - oy)
