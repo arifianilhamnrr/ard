@@ -328,7 +328,8 @@ fn run_input_loop(output_name: &str, rx: Receiver<InputCommand>) -> Result<(), S
                     p.frame();
                 }
             }
-            InputCommand::PointerBtn { button, pressed } => {
+            // Wayland has no click count; compositors and apps derive double clicks themselves.
+            InputCommand::PointerBtn { button, pressed, .. } => {
                 if let Some(p) = &vptr {
                     let st = if pressed {
                         wl_pointer::ButtonState::Pressed

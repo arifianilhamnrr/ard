@@ -17,7 +17,13 @@ pub struct StreamParams {
 pub enum InputCommand {
     PointerAbs { x: f32, y: f32 },
     PointerRel { dx: f32, dy: f32 },
-    PointerBtn { button: u32, pressed: bool },
+    PointerBtn {
+        button: u32,
+        pressed: bool,
+        /// Only macOS needs this, to keep a drag from being counted as a double click.
+        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+        drag_start: bool,
+    },
     PointerScroll { dx: f32, dy: f32 },
     KeyEvent { keycode: u32, pressed: bool },
     RebindOutput,

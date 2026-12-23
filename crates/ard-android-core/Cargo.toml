@@ -8,6 +8,9 @@ name = "ard_core"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+aes = "0.8"
+aes-gcm = "0.10"
+getrandom = "0.2"
 ard-proto = { path = "../ard-proto" }
 jni = "0.21"
 log.workspace = true
@@ -16,3 +19,6 @@ serde_json.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = "0.14"
+
+[build-dependencies]
+cc = "1.2"

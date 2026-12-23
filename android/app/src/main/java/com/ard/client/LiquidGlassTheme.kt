@@ -1,13 +1,8 @@
 package com.ard.client
 
 import android.os.Build
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
@@ -19,7 +14,6 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
@@ -34,7 +28,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
@@ -85,121 +78,129 @@ data class LiquidGlassColors(
     val glassElevatedTop: Color,
 )
 
-/**
- * Exact semantic palette from Remote-TV DESIGN.md §3.1 (Living Room Night + Deep Zinc + Signal Blue).
- */
-private val LivingRoomNightGlass = LiquidGlassColors(
+/** Arctic Dusk: cool blue-grey night (DESIGN.md). Text stays at least 4.5:1 on every surface. */
+private val ArcticDuskGlass = LiquidGlassColors(
     isDark = true,
-    canvasBase = Color(0xFF0B0B0E),
-    deepSurface = Color(0xFF16161A),
-    opaqueGlass = Color(0xFF2A2A2E),
-    innerFill = Color(0x14FFFFFF),
-    innerFillPressed = Color(0x26FFFFFF),
-    hairline = Color(0x40FFFFFF),
-    divider = Color(0x26FFFFFF),
-    textPrimary = Color(0xFFFFFFFF),
-    textSecondary = Color(0xB8FFFFFF),
-    textMuted = Color(0x88FFFFFF),
-    accent = Color(0xFF4A8FE7),
-    accentGlassTint = Color(0x4C4A8FE7),
-    accentChipTint = Color(0x664A8FE7),
-    accentSoft = Color(0x2E4A8FE7),
-    onAccent = Color(0xFFFFFFFF),
-    statusOnline = Color(0xFF3FB37F),
-    statusOnlineSoft = Color(0x2B3FB37F),
-    statusWarm = Color(0xFFE0A43A),
-    statusWarmSoft = Color(0x2BE0A43A),
-    statusDanger = Color(0xFFE5534B),
-    statusDangerSoft = Color(0x2BE5534B),
-    dialogScrim = Color(0x52000000),
-    glassSubtle = Color(0x14FFFFFF),
-    glassElevatedTop = Color(0xCC1E1E24),
+    canvasBase = Color(0xFF0E141D),
+    deepSurface = Color(0xFF17202C),
+    opaqueGlass = Color(0xFF1E2938),
+    innerFill = Color(0x14E6F0FF),
+    innerFillPressed = Color(0x29E6F0FF),
+    hairline = Color(0x3DD4E4FF),
+    divider = Color(0x1FD4E4FF),
+    textPrimary = Color(0xFFF1F6FB),
+    textSecondary = Color(0xFFC0D0E3),
+    textMuted = Color(0xFF90A5BD),
+    accent = Color(0xFF5B9BEA),
+    accentGlassTint = Color(0x4C5B9BEA),
+    accentChipTint = Color(0x665B9BEA),
+    accentSoft = Color(0x335B9BEA),
+    onAccent = Color(0xFF06111F),
+    statusOnline = Color(0xFF6FCFAB),
+    statusOnlineSoft = Color(0x2E6FCFAB),
+    statusWarm = Color(0xFFE0B36A),
+    statusWarmSoft = Color(0x2EE0B36A),
+    statusDanger = Color(0xFFEC8C8C),
+    statusDangerSoft = Color(0x2EEC8C8C),
+    dialogScrim = Color(0xB3080C12),
+    glassSubtle = Color(0x14E6F0FF),
+    glassElevatedTop = Color(0xF21B2534),
 )
 
-/**
- * Exact light palette from Remote-TV DESIGN.md §3.2 (Paper Mist + Dark Ink + Signal Blue).
- */
-private val PaperMistGlass = LiquidGlassColors(
+/** Glacial Mist: the light counterpart. */
+private val GlacialMistGlass = LiquidGlassColors(
     isDark = false,
-    canvasBase = Color(0xFFEEF0F4),
-    deepSurface = Color(0xFFF6F7FA),
-    opaqueGlass = Color(0xFFF2F2F6),
-    innerFill = Color(0x12000000),
-    innerFillPressed = Color(0x22000000),
-    hairline = Color(0x33000000),
-    divider = Color(0x20000000),
-    textPrimary = Color(0xDE000000),
-    textSecondary = Color(0x99000000),
-    textMuted = Color(0x73000000),
-    accent = Color(0xFF2E74D1),
-    accentGlassTint = Color(0x4C4A8FE7),
-    accentChipTint = Color(0x664A8FE7),
-    accentSoft = Color(0x224A8FE7),
-    onAccent = Color(0xFFFFFFFF),
-    statusOnline = Color(0xFF1F8F5F),
-    statusOnlineSoft = Color(0x221F8F5F),
-    statusWarm = Color(0xFFB87E1E),
-    statusWarmSoft = Color(0x22B87E1E),
-    statusDanger = Color(0xFFC73C35),
-    statusDangerSoft = Color(0x22C73C35),
-    dialogScrim = Color(0x52000000),
-    glassSubtle = Color(0x12000000),
-    glassElevatedTop = Color(0xE0F2F2F6),
+    canvasBase = Color(0xFFE8EEF6),
+    deepSurface = Color(0xFFF5F8FC),
+    opaqueGlass = Color(0xFFFFFFFF),
+    innerFill = Color(0x0F17324F),
+    innerFillPressed = Color(0x1F17324F),
+    hairline = Color(0x2E17324F),
+    divider = Color(0x1A17324F),
+    textPrimary = Color(0xFF122131),
+    textSecondary = Color(0xFF395069),
+    textMuted = Color(0xFF536B85),
+    accent = Color(0xFF2D6CA6),
+    accentGlassTint = Color(0x4C2D6CA6),
+    accentChipTint = Color(0x332D6CA6),
+    accentSoft = Color(0x1F2D6CA6),
+    onAccent = Color(0xFFF7FBFF),
+    statusOnline = Color(0xFF237A62),
+    statusOnlineSoft = Color(0x22237A62),
+    statusWarm = Color(0xFF8A5F17),
+    statusWarmSoft = Color(0x22996B1B),
+    statusDanger = Color(0xFFB64343),
+    statusDangerSoft = Color(0x22B64343),
+    dialogScrim = Color(0x8A0E1A2A),
+    glassSubtle = Color(0x0F17324F),
+    glassElevatedTop = Color(0xF7FFFFFF),
 )
 
-val LocalLiquidGlass = staticCompositionLocalOf { LivingRoomNightGlass }
+val LocalLiquidGlass = staticCompositionLocalOf { ArcticDuskGlass }
 
 private val ArdTypography = Typography(
     headlineSmall = TextStyle(
         fontFamily = GeistFontFamily,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 18.sp,
-        lineHeight = 23.sp,
+        fontSize = 24.sp,
+        lineHeight = 30.sp,
         letterSpacing = (-0.4).sp,
     ),
     titleLarge = TextStyle(
         fontFamily = GeistFontFamily,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 15.sp,
-        lineHeight = 20.sp,
+        fontSize = 20.sp,
+        lineHeight = 26.sp,
         letterSpacing = (-0.2).sp,
     ),
     titleMedium = TextStyle(
         fontFamily = GeistFontFamily,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 13.5.sp,
-        lineHeight = 18.sp,
+        fontSize = 16.sp,
+        lineHeight = 22.sp,
         letterSpacing = (-0.1).sp,
+    ),
+    titleSmall = TextStyle(
+        fontFamily = GeistFontFamily,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 14.sp,
+        lineHeight = 20.sp,
+    ),
+    bodyLarge = TextStyle(
+        fontFamily = GeistFontFamily,
+        fontWeight = FontWeight.Normal,
+        fontSize = 16.sp,
+        lineHeight = 24.sp,
     ),
     bodyMedium = TextStyle(
         fontFamily = GeistFontFamily,
         fontWeight = FontWeight.Normal,
-        fontSize = 12.5.sp,
-        lineHeight = 17.sp,
+        fontSize = 14.sp,
+        lineHeight = 20.sp,
     ),
     bodySmall = TextStyle(
         fontFamily = GeistFontFamily,
         fontWeight = FontWeight.Normal,
-        fontSize = 11.sp,
-        lineHeight = 15.sp,
+        fontSize = 13.sp,
+        lineHeight = 18.sp,
     ),
     labelLarge = TextStyle(
         fontFamily = GeistFontFamily,
         fontWeight = FontWeight.Medium,
-        fontSize = 11.5.sp,
-        lineHeight = 15.sp,
+        fontSize = 14.sp,
+        lineHeight = 18.sp,
     ),
     labelMedium = TextStyle(
         fontFamily = GeistFontFamily,
         fontWeight = FontWeight.Medium,
-        fontSize = 10.5.sp,
-        lineHeight = 14.sp,
+        fontSize = 13.sp,
+        lineHeight = 16.sp,
     ),
     labelSmall = TextStyle(
         fontFamily = GeistFontFamily,
         fontWeight = FontWeight.Medium,
-        fontSize = 9.5.sp,
-        lineHeight = 12.sp,
+        fontSize = 12.sp,
+        lineHeight = 16.sp,
     ),
 )
 
@@ -208,7 +209,7 @@ fun ArdLiquidTheme(
     darkTheme: Boolean = true, // Dark-first per DESIGN.md §1.4 ("Gelap lebih dulu")
     content: @Composable () -> Unit,
 ) {
-    val glass = if (darkTheme) LivingRoomNightGlass else PaperMistGlass
+    val glass = if (darkTheme) ArcticDuskGlass else GlacialMistGlass
     val colorScheme = if (darkTheme) {
         darkColorScheme(
             primary = glass.accent,
@@ -320,14 +321,9 @@ fun LiquidGlassSurface(
             Modifier.background(
                 Brush.verticalGradient(
                     colors = listOf(
-                        Color(0x5218202E),
-                        Color(0x40121824),
+                        glass.glassElevatedTop,
+                        glass.deepSurface.copy(alpha = 0.92f),
                     )
-                )
-            ).background(
-                Brush.verticalGradient(
-                    0.0f to Color(0x26FFFFFF),
-                    0.28f to Color.Transparent,
                 )
             )
         } else {
@@ -356,21 +352,21 @@ fun LiquidGlassSurface(
                 listOf(glass.accent.copy(alpha = 0.78f), glass.accent.copy(alpha = 0.64f))
             )
             material == GlassMaterialMode.FROSTED || elevated -> Brush.verticalGradient(
-                listOf(Color(0xB8202838), Color(0x9E141924))
+                listOf(glass.glassElevatedTop, glass.deepSurface.copy(alpha = 0.95f))
             )
             material == GlassMaterialMode.CLEAR -> Brush.verticalGradient(
-                listOf(Color(0x88242D3E), Color(0x6E161C28))
+                listOf(glass.deepSurface.copy(alpha = 0.55f), glass.deepSurface.copy(alpha = 0.45f))
             )
             else -> Brush.verticalGradient(
-                listOf(Color(0xA61E2635), Color(0x8E141923))
+                listOf(glass.opaqueGlass.copy(alpha = 0.72f), glass.deepSurface.copy(alpha = 0.66f))
             )
         }
         val topSheen = Brush.verticalGradient(
-            0.00f to Color(0x36FFFFFF),
-            0.35f to Color(0x0BFFFFFF),
+            0.00f to Color(0x12FFFFFF),
+            0.35f to Color(0x04FFFFFF),
             1.00f to Color.Transparent,
         )
-        val spec = if (material == GlassMaterialMode.CLEAR || material == GlassMaterialMode.FROSTED) 0.86f else 0.72f
+        val spec = if (glass.isDark) 0.30f else 0.85f
         Box(
             modifier = modifier
                 .clip(shape)
@@ -395,56 +391,8 @@ fun LiquidGlassSurface(
                         cornerRadius = CornerRadius(r, r),
                         style = Stroke(width = 1.4f),
                     )
-                    // Inner frosted light scatter rim
-                    drawRoundRect(
-                        color = Color.White.copy(alpha = 0.10f),
-                        topLeft = Offset(2.0f, 2.0f),
-                        size = Size((size.width - 4f).coerceAtLeast(0f), (size.height - 4f).coerceAtLeast(0f)),
-                        cornerRadius = CornerRadius((r - 1.5f).coerceAtLeast(0f), (r - 1.5f).coerceAtLeast(0f)),
-                        style = Stroke(width = 1.0f),
-                    )
                 },
             content = content,
         )
     }
-}
-
-/**
- * Inner control surface for buttons/pills/chips sitting *inside* a [LiquidGlassSurface] panel
- * (strictly obeying Remote-TV DESIGN.md §1.3 & §8.2: no glass stacked on top of glass).
- */
-@Composable
-fun LiquidInnerSurface(
-    modifier: Modifier = Modifier,
-    cornerRadius: Dp = 999.dp,
-    accentSelected: Boolean = false,
-    interactionSource: MutableInteractionSource? = null,
-    content: @Composable BoxScope.() -> Unit,
-) {
-    val glass = LocalLiquidGlass.current
-    val pressed = interactionSource?.collectIsPressedAsState()?.value ?: false
-    val pressScale by animateFloatAsState(
-        targetValue = if (pressed) 0.96f else 1f,
-        animationSpec = spring(dampingRatio = 0.75f, stiffness = 400f),
-        label = "innerPress",
-    )
-    val shape = RoundedCornerShape(cornerRadius)
-    val fill = when {
-        accentSelected -> glass.accentChipTint
-        pressed -> glass.innerFillPressed
-        else -> glass.innerFill
-    }
-    val borderColor = if (accentSelected) glass.accent.copy(alpha = 0.72f) else glass.hairline.copy(alpha = 0.45f)
-
-    Box(
-        modifier = modifier
-            .graphicsLayer {
-                scaleX = pressScale
-                scaleY = pressScale
-            }
-            .clip(shape)
-            .background(fill)
-            .border(1.dp, borderColor, shape),
-        content = content,
-    )
 }

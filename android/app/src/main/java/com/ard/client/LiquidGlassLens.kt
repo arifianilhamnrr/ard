@@ -3,7 +3,6 @@ package com.ard.client
 import android.graphics.Canvas
 import android.graphics.Color as AndroidColor
 import android.graphics.Paint
-import android.graphics.Path
 import android.graphics.RadialGradient
 import android.graphics.RenderEffect
 import android.graphics.RenderNode
@@ -289,85 +288,34 @@ class LiquidBackdropState(
 
 val LocalLiquidBackdrop = compositionLocalOf<LiquidBackdropState?> { null }
 
-/**
- * Rich, high-detail organic ambient backdrop ported directly from Remote-TV (`AmbientBackdrop`)
- * so every Liquid Glass bevel visibly bends luminous orbs & crisp architectural curves.
- * "Refraction is invisible over a flat colour or a smooth gradient." (DESIGN.md §1)
- */
+/** Calm cool-toned light behind the glass surfaces: two soft blooms on a blue-grey base. */
 internal fun drawOrganicAmbientBackdrop(
     canvas: Canvas,
     w: Float,
     h: Float,
     isDark: Boolean,
 ) {
-    // 1. Living Room Night (#0B0B0E) or Paper Mist (#EEF0F4) base canvas
     val basePaint = Paint().apply {
-        color = if (isDark) 0xFF0B0B0E.toInt() else 0xFFEEF0F4.toInt()
+        color = if (isDark) 0xFF0E141D.toInt() else 0xFFE8EEF6.toInt()
     }
     canvas.drawRect(0f, 0f, w, h, basePaint)
 
     val longest = maxOf(w, h)
-
-    // 2. Luminous organic orbs (Signal Blue, Link Green, Amber, Deep Cobalt)
-    data class Orb(val cx: Float, val cy: Float, val r: Float, val color: Int)
-    val orbs = listOf(
-        Orb(w * 0.20f, h * 0.22f, longest * 0.44f, if (isDark) 0x854A8FE7.toInt() else 0x6E4A8FE7),
-        Orb(w * 0.82f, h * 0.30f, longest * 0.38f, if (isDark) 0x6E3FB37F else 0x5A3FB37F),
-        Orb(w * 0.36f, h * 0.78f, longest * 0.42f, if (isDark) 0x5AE0A43A else 0x45E0A43A),
-        Orb(w * 0.76f, h * 0.82f, longest * 0.36f, if (isDark) 0x7A2E5A9E else 0x5E8AB4F8),
+    data class Bloom(val cx: Float, val cy: Float, val r: Float, val color: Int)
+    val blooms = listOf(
+        Bloom(w * 0.12f, h * 0.05f, longest * 0.62f, if (isDark) 0x5C35639E else 0x8CA9C8EC.toInt()),
+        Bloom(w * 0.92f, h * 0.95f, longest * 0.56f, if (isDark) 0x4A2F6B7E else 0x7AB7D3E0),
     )
-
-    for (orb in orbs) {
-        val transparent = orb.color and 0x00FFFFFF
+    for (bloom in blooms) {
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             shader = RadialGradient(
-                orb.cx, orb.cy, orb.r,
-                intArrayOf(orb.color, transparent),
+                bloom.cx, bloom.cy, bloom.r,
+                intArrayOf(bloom.color, bloom.color and 0x00FFFFFF),
                 floatArrayOf(0f, 1f),
                 Shader.TileMode.CLAMP,
             )
         }
-        canvas.drawCircle(orb.cx, orb.cy, orb.r, paint)
-    }
-
-    // 3. Sculpted luminous focus spheres (gives crisp optical edges that refract dramatically on glass rims)
-    val discPaint1 = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        shader = RadialGradient(
-            w * 0.70f, h * 0.22f, longest * 0.24f,
-            if (isDark) intArrayOf(0x665EA8FF, 0x332A65B8, 0x00102038)
-            else intArrayOf(0x755EA8FF, 0x3A2A65B8, 0x0090B8E8),
-            floatArrayOf(0f, 0.72f, 1f),
-            Shader.TileMode.CLAMP,
-        )
-    }
-    canvas.drawCircle(w * 0.72f, h * 0.24f, longest * 0.20f, discPaint1)
-
-    val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = (longest * 0.0022f).coerceIn(2f, 4.5f)
-        color = if (isDark) 0x38FFFFFF else 0x30000000
-    }
-    canvas.drawCircle(w * 0.72f, h * 0.24f, longest * 0.20f, ringPaint)
-    canvas.drawCircle(w * 0.22f, h * 0.76f, longest * 0.24f, ringPaint)
-
-    // 4. Crisp architectural bezier horizon arcs (exact Remote-TV AmbientBackdrop)
-    val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = (longest * 0.0016f).coerceIn(1.5f, 3.0f)
-        color = if (isDark) 0x26FFFFFF else 0x20000000
-    }
-    for (i in 0 until 6) {
-        val y = h * (0.14f + i * 0.145f)
-        val path = Path().apply {
-            moveTo(-40f, y)
-            quadTo(
-                w * 0.5f,
-                y + if (i % 2 == 0) -longest * 0.045f else longest * 0.045f,
-                w + 40f,
-                y - longest * 0.015f,
-            )
-        }
-        canvas.drawPath(path, linePaint)
+        canvas.drawCircle(bloom.cx, bloom.cy, bloom.r, paint)
     }
 }
 

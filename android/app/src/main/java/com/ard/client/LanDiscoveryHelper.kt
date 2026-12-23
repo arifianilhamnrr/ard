@@ -7,15 +7,25 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.util.Log
 import java.net.Inet4Address
+import java.util.ArrayDeque
 import java.util.concurrent.Executors
 
+/** A Sunshine or Screen Sharing server announced on the local network. */
+data class NearbyServer(
+    val protocol: String,
+    val name: String,
+    val address: String,
+    val port: Int,
+)
+
 /**
- * Combines Android native mDNS (NsdManager `_ard._tcp.`) + WifiManager.MulticastLock
- * so Linux (Avahi) and macOS (dns-sd) hosts are auto-discovered across any Wi-Fi network.
+ * Android mDNS discovery + multicast lock. ARD hosts (`_ard._tcp`) go into the Rust registry;
+ * Sunshine (`_nvstream._tcp`) and macOS Screen Sharing (`_rfb._tcp`) are reported as [NearbyServer].
  */
 class LanDiscoveryHelper(
     context: Context,
-    private val onHostsUpdated: () -> Unit,
+    private val onArdHostsUpdated: () -> Unit,
+    private val onNearby: (NearbyServer) -> Unit,
 ) {
     private val appCtx = context.applicationContext
     private val nsd = appCtx.getSystemService(Context.NSD_SERVICE) as? NsdManager
@@ -23,8 +33,12 @@ class LanDiscoveryHelper(
     private val executor = Executors.newSingleThreadExecutor()
 
     private var multicastLock: WifiManager.MulticastLock? = null
-    private var discoveryListener: NsdManager.DiscoveryListener? = null
+    private val listeners = mutableListOf<NsdManager.DiscoveryListener>()
     private var started = false
+
+    // Before Android 14 only one resolve may be in flight at a time.
+    private val resolveQueue = ArrayDeque<Pair<NsdServiceInfo, String>>()
+    private var resolving = false
 
     fun start() {
         if (started) return
@@ -37,33 +51,28 @@ class LanDiscoveryHelper(
             multicastLock = lock
         }
 
-        val listener = object : NsdManager.DiscoveryListener {
-            override fun onDiscoveryStarted(regType: String) {
-                Log.i(TAG, "mDNS discovery started for $regType")
+        for (type in listOf(TYPE_ARD, TYPE_SUNSHINE, TYPE_VNC)) {
+            val listener = object : NsdManager.DiscoveryListener {
+                override fun onDiscoveryStarted(regType: String) {
+                    Log.i(TAG, "mDNS discovery started for $regType")
+                }
+
+                override fun onServiceFound(serviceInfo: NsdServiceInfo) = resolveService(serviceInfo, type)
+                override fun onServiceLost(serviceInfo: NsdServiceInfo) {}
+                override fun onDiscoveryStopped(serviceType: String) {}
+                override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                    Log.w(TAG, "mDNS start failed for $serviceType: $errorCode")
+                }
+
+                override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
             }
-
-            override fun onServiceFound(serviceInfo: NsdServiceInfo) {
-                resolveService(serviceInfo)
-            }
-
-            override fun onServiceLost(serviceInfo: NsdServiceInfo) {}
-            override fun onDiscoveryStopped(serviceType: String) {}
-            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
-                Log.w(TAG, "mDNS start failed: $errorCode")
-            }
-
-            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
-        }
-        discoveryListener = listener
-
-        runCatching {
-            nsd?.discoverServices("_ard._tcp.", NsdManager.PROTOCOL_DNS_SD, listener)
-        }.onFailure {
-            Log.w(TAG, "Failed starting NsdManager discovery: ${it.message}")
+            listeners += listener
+            runCatching { nsd?.discoverServices(type, NsdManager.PROTOCOL_DNS_SD, listener) }
+                .onFailure { Log.w(TAG, "Failed starting discovery for $type: ${it.message}") }
         }
     }
 
-    private fun resolveService(serviceInfo: NsdServiceInfo) {
+    private fun resolveService(serviceInfo: NsdServiceInfo, type: String) {
         val mgr = nsd ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             runCatching {
@@ -73,7 +82,7 @@ class LanDiscoveryHelper(
                     object : NsdManager.ServiceInfoCallback {
                         override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {}
                         override fun onServiceUpdated(info: NsdServiceInfo) {
-                            handleResolved(info)
+                            handleResolved(info, type)
                             runCatching { mgr.unregisterServiceInfoCallback(this) }
                         }
 
@@ -83,22 +92,38 @@ class LanDiscoveryHelper(
                 )
             }
         } else {
-            @Suppress("DEPRECATION")
-            runCatching {
-                mgr.resolveService(
-                    serviceInfo,
-                    object : NsdManager.ResolveListener {
-                        override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {}
-                        override fun onServiceResolved(info: NsdServiceInfo) {
-                            handleResolved(info)
-                        }
-                    },
-                )
-            }
+            synchronized(resolveQueue) { resolveQueue.add(serviceInfo to type) }
+            resolveNext()
         }
     }
 
-    private fun handleResolved(info: NsdServiceInfo) {
+    @Suppress("DEPRECATION")
+    private fun resolveNext() {
+        val (next, type) = synchronized(resolveQueue) {
+            if (resolving) return
+            val item = resolveQueue.poll() ?: return
+            resolving = true
+            item
+        }
+        fun finished() {
+            synchronized(resolveQueue) { resolving = false }
+            resolveNext()
+        }
+        runCatching {
+            nsd?.resolveService(
+                next,
+                object : NsdManager.ResolveListener {
+                    override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) = finished()
+                    override fun onServiceResolved(info: NsdServiceInfo) {
+                        handleResolved(info, type)
+                        finished()
+                    }
+                },
+            )
+        }.onFailure { finished() }
+    }
+
+    private fun handleResolved(info: NsdServiceInfo, type: String) {
         val ip = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             info.hostAddresses.firstOrNull { it is Inet4Address }?.hostAddress
                 ?: info.hostAddresses.firstOrNull()?.hostAddress
@@ -107,38 +132,47 @@ class LanDiscoveryHelper(
             info.host?.hostAddress
         } ?: return
 
-        val attrs = info.attributes
-        val hostId = attrs["host_id"]?.let { String(it) } ?: ""
-        val osName = attrs["os"]?.let { String(it) } ?: ""
-        val outputName = attrs["output"]?.let { String(it) } ?: ""
-        val port = if (info.port > 0) info.port else 48100
-
-        Log.i(TAG, "Resolved mDNS host '${info.serviceName}' ($hostId) -> $ip:$port ($osName)")
-        ArdCore.nativeRegisterDiscoveredHost(
-            hostId,
-            info.serviceName ?: "ARD Host",
-            osName,
-            ip,
-            port,
-            outputName,
-        )
-        onHostsUpdated()
+        val name = info.serviceName ?: ip
+        Log.i(TAG, "Resolved $type '$name' -> $ip:${info.port}")
+        when (type) {
+            TYPE_SUNSHINE -> onNearby(
+                NearbyServer(ConnectionProfile.PROTOCOL_SUNSHINE, name, ip, if (info.port > 0) info.port else 47989),
+            )
+            TYPE_VNC -> onNearby(
+                NearbyServer(ConnectionProfile.PROTOCOL_VNC, name, ip, if (info.port > 0) info.port else 5900),
+            )
+            else -> {
+                val attrs = info.attributes
+                ArdCore.nativeRegisterDiscoveredHost(
+                    attrs["host_id"]?.let { String(it) } ?: "",
+                    name,
+                    attrs["os"]?.let { String(it) } ?: "",
+                    ip,
+                    if (info.port > 0) info.port else 48100,
+                    attrs["output"]?.let { String(it) } ?: "",
+                )
+                onArdHostsUpdated()
+            }
+        }
     }
 
     fun stop() {
         if (!started) return
         started = false
-        discoveryListener?.let { listener ->
-            runCatching { nsd?.stopServiceDiscovery(listener) }
+        listeners.forEach { runCatching { nsd?.stopServiceDiscovery(it) } }
+        listeners.clear()
+        synchronized(resolveQueue) {
+            resolveQueue.clear()
+            resolving = false
         }
-        discoveryListener = null
-        multicastLock?.let { lock ->
-            runCatching { if (lock.isHeld) lock.release() }
-        }
+        multicastLock?.let { lock -> runCatching { if (lock.isHeld) lock.release() } }
         multicastLock = null
     }
 
     companion object {
         private const val TAG = "ArdDiscovery"
+        private const val TYPE_ARD = "_ard._tcp."
+        private const val TYPE_SUNSHINE = "_nvstream._tcp."
+        private const val TYPE_VNC = "_rfb._tcp."
     }
 }

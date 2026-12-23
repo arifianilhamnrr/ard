@@ -9,6 +9,7 @@ mkdir -p "$DIST_DIR" "$JNI_DIR"
 
 echo "==> [1/4] Testing & building ard-host (release)..."
 cd "$ROOT_DIR"
+git submodule update --init --recursive
 cargo test -p ard-proto
 cargo build -p ard-host --release
 cp "$ROOT_DIR/target/release/ard-host" "$DIST_DIR/ard-host.tmp"

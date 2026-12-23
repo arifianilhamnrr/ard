@@ -11,8 +11,8 @@ android {
         applicationId = "com.ard.client"
         minSdk = 29
         targetSdk = 36
-        versionCode = 14
-        versionName = "0.7.1"
+        versionCode = 15
+        versionName = "0.8.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -66,4 +66,8 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.material3:material3")
+
+    testImplementation("junit:junit:4.13.2")
+    // Android's org.json is only a stub on the JVM.
+    testImplementation("org.json:json:20240303")
 }

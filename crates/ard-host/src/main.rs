@@ -642,8 +642,16 @@ fn handle_connection(
                         reader_input.send(InputCommand::PointerRel { dx, dy });
                         reader_input_act.store(true, Ordering::Relaxed);
                     }
-                    Ok(Message::PointerBtn { button, pressed }) => {
-                        reader_input.send(InputCommand::PointerBtn { button, pressed });
+                    Ok(Message::PointerBtn {
+                        button,
+                        pressed,
+                        drag_start,
+                    }) => {
+                        reader_input.send(InputCommand::PointerBtn {
+                            button,
+                            pressed,
+                            drag_start,
+                        });
                         reader_input_act.store(true, Ordering::Relaxed);
                     }
                     Ok(Message::PointerScroll { dx, dy }) => {

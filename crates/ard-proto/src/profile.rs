@@ -31,6 +31,15 @@ pub enum TouchMode {
     Trackpad,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum HostProtocol {
+    #[default]
+    Ard,
+    Sunshine,
+    Vnc,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairedHost {
     pub host_id: String,
@@ -70,6 +79,20 @@ pub struct ConnectionProfile {
     pub audio_mode: AudioMode,
     #[serde(default = "default_audio_mute")]
     pub audio_mute_host: bool,
+    /// Which server this profile talks to: ARD Host, Sunshine, or macOS Screen Sharing (VNC).
+    #[serde(default)]
+    pub protocol: HostProtocol,
+    /// Screen Sharing account name. The password is stored separately by the Android app.
+    #[serde(default)]
+    pub username: String,
+    /// Sunshine application to launch; `0` means the "Desktop" entry.
+    #[serde(default)]
+    pub app_id: u32,
+    #[serde(default)]
+    pub app_name: String,
+    /// Screen Sharing only: which keysym stands for the Mac's Command key ("alt", "meta", "super").
+    #[serde(default)]
+    pub command_key: String,
 }
 
 fn default_audio_mute() -> bool {
@@ -126,6 +149,11 @@ pub fn default_profiles() -> Vec<ConnectionProfile> {
             touch_mode: TouchMode::Direct,
             audio_mode: AudioMode::Stereo,
             audio_mute_host: true,
+            protocol: HostProtocol::Ard,
+            username: String::new(),
+            app_id: 0,
+            app_name: String::new(),
+            command_key: String::new(),
         },
         ConnectionProfile {
             id: "usb-coding-landscape".into(),
@@ -146,6 +174,11 @@ pub fn default_profiles() -> Vec<ConnectionProfile> {
             touch_mode: TouchMode::Trackpad,
             audio_mode: AudioMode::Stereo,
             audio_mute_host: true,
+            protocol: HostProtocol::Ard,
+            username: String::new(),
+            app_id: 0,
+            app_name: String::new(),
+            command_key: String::new(),
         },
         ConnectionProfile {
             id: "usb-reading-portrait".into(),
@@ -166,6 +199,11 @@ pub fn default_profiles() -> Vec<ConnectionProfile> {
             touch_mode: TouchMode::Direct,
             audio_mode: AudioMode::Stereo,
             audio_mute_host: true,
+            protocol: HostProtocol::Ard,
+            username: String::new(),
+            app_id: 0,
+            app_name: String::new(),
+            command_key: String::new(),
         },
         ConnectionProfile {
             id: "wifi-balanced".into(),
@@ -186,6 +224,11 @@ pub fn default_profiles() -> Vec<ConnectionProfile> {
             touch_mode: TouchMode::Direct,
             audio_mode: AudioMode::Stereo,
             audio_mute_host: true,
+            protocol: HostProtocol::Ard,
+            username: String::new(),
+            app_id: 0,
+            app_name: String::new(),
+            command_key: String::new(),
         },
     ]
 }

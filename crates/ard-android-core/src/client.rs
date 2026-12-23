@@ -6,7 +6,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ard_proto::{
-    read_message, write_message, AudioMode, ConnectionProfile, ConnectionType, HelloMsg, Message,
+    read_message, write_message, AudioMode, ConnectionProfile, ConnectionType, HelloMsg,
+    HostProtocol, Message,
     OrientationMode, PairRequestMsg, PairedHost, ReconfigureMsg, ResolutionMode, TouchMode,
     VideoCodec, FRAME_FLAG_KEYFRAME, PROTOCOL_VERSION,
 };
@@ -211,6 +212,11 @@ pub fn pair_with_host(
                     touch_mode: TouchMode::Direct,
                     audio_mode: AudioMode::Stereo,
                     audio_mute_host: true,
+                    protocol: HostProtocol::Ard,
+                    username: String::new(),
+                    app_id: 0,
+                    app_name: String::new(),
+                    command_key: String::new(),
                 };
                 let _ = profiles::upsert_profile(wifi_profile);
             }

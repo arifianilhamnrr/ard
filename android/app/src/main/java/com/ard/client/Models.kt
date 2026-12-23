@@ -51,6 +51,11 @@ data class ConnectionProfile(
     val touchMode: String = "direct", // "direct" | "trackpad"
     val audioMode: String = "stereo", // "off" | "stereo" | "surround51" | "surround71"
     val audioMuteHost: Boolean = true,
+    val protocol: String = PROTOCOL_ARD,
+    val username: String = "",
+    val appId: Int = 0,
+    val appName: String = "",
+    val commandKey: String = "alt",
 ) {
     fun toJson(): String {
         val obj = JSONObject()
@@ -72,10 +77,19 @@ data class ConnectionProfile(
         obj.put("touch_mode", touchMode)
         obj.put("audio_mode", audioMode)
         obj.put("audio_mute_host", audioMuteHost)
+        obj.put("protocol", protocol)
+        obj.put("username", username)
+        obj.put("app_id", appId)
+        obj.put("app_name", appName)
+        obj.put("command_key", commandKey)
         return obj.toString()
     }
 
     companion object {
+        const val PROTOCOL_ARD = "ard"
+        const val PROTOCOL_SUNSHINE = "sunshine"
+        const val PROTOCOL_VNC = "vnc"
+
         fun fromJsonObject(obj: JSONObject): ConnectionProfile {
             return ConnectionProfile(
                 id = obj.optString("id", ""),
@@ -96,6 +110,11 @@ data class ConnectionProfile(
                 touchMode = obj.optString("touch_mode", "direct"),
                 audioMode = obj.optString("audio_mode", "stereo"),
                 audioMuteHost = obj.optBoolean("audio_mute_host", true),
+                protocol = obj.optString("protocol", PROTOCOL_ARD),
+                username = obj.optString("username", ""),
+                appId = obj.optInt("app_id", 0),
+                appName = obj.optString("app_name", ""),
+                commandKey = obj.optString("command_key", "").ifEmpty { "alt" },
             )
         }
 

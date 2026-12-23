@@ -424,7 +424,12 @@ extern "C" {
 
     fn ard_mac_pointer_abs(display_id: c_uint, x_norm: f32, y_norm: f32);
     fn ard_mac_pointer_rel(display_id: c_uint, dx: f32, dy: f32);
-    fn ard_mac_pointer_btn(display_id: c_uint, linux_btn: c_uint, pressed: c_int);
+    fn ard_mac_pointer_btn(
+        display_id: c_uint,
+        linux_btn: c_uint,
+        pressed: c_int,
+        drag_start: c_int,
+    );
     fn ard_mac_pointer_scroll(dx: f32, dy: f32);
     fn ard_mac_key_event(evdev_keycode: c_uint, pressed: c_int);
 }
@@ -441,8 +446,12 @@ impl PlatformInputHandle {
         match cmd {
             InputCommand::PointerAbs { x, y } => unsafe { ard_mac_pointer_abs(disp, x, y) },
             InputCommand::PointerRel { dx, dy } => unsafe { ard_mac_pointer_rel(disp, dx, dy) },
-            InputCommand::PointerBtn { button, pressed } => unsafe {
-                ard_mac_pointer_btn(disp, button, if pressed { 1 } else { 0 })
+            InputCommand::PointerBtn {
+                button,
+                pressed,
+                drag_start,
+            } => unsafe {
+                ard_mac_pointer_btn(disp, button, c_int::from(pressed), c_int::from(drag_start))
             },
             InputCommand::PointerScroll { dx, dy } => unsafe { ard_mac_pointer_scroll(dx, dy) },
             InputCommand::KeyEvent { keycode, pressed } => unsafe {

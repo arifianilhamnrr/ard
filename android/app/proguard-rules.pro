@@ -12,5 +12,10 @@
     public void onDisconnected(java.lang.String);
 }
 
+# Sunshine streaming: JNI entrypoints and the callbacks libard_core.so invokes by name
+-keep class com.ard.client.moonlight.MoonlightBridge { *; }
+-keep interface com.ard.client.moonlight.MoonlightBridge$Listener { *; }
+-keep class * implements com.ard.client.moonlight.MoonlightBridge$Listener { *; }
+
 -dontwarn kotlin.jvm.internal.**
 -dontwarn kotlinx.coroutines.**

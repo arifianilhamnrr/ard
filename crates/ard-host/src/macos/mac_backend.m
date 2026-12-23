@@ -708,6 +708,37 @@ static int g_left_down = 0;
 static int g_right_down = 0;
 static CGEventFlags g_mod_flags = 0;
 
+/* macOS does not work out double clicks for synthetic events: each mouse event has to carry the
+ * click count itself, otherwise two quick clicks stay two single clicks. */
+static int64_t g_click_count = 1;
+static CFAbsoluteTime g_click_time = 0;
+static CGPoint g_click_pos = {0, 0};
+static uint32_t g_click_button = 0;
+
+static int64_t ard_mac_next_click_count(uint32_t linux_btn, CGPoint pos) {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    int repeat = linux_btn == g_click_button &&
+                 (now - g_click_time) <= [NSEvent doubleClickInterval] &&
+                 fabs(pos.x - g_click_pos.x) <= 5.0 && fabs(pos.y - g_click_pos.y) <= 5.0;
+    g_click_count = repeat ? g_click_count + 1 : 1;
+    g_click_time = now;
+    g_click_pos = pos;
+    g_click_button = linux_btn;
+    return g_click_count;
+}
+
+/* Post a pointer event carrying the current click count and held keyboard modifiers. */
+static void ard_mac_post_mouse(CGEventType type, CGPoint pos, CGMouseButton button) {
+    CGEventRef ev = CGEventCreateMouseEvent(NULL, type, pos, button);
+    if (!ev) return;
+    if (type != kCGEventMouseMoved) {
+        CGEventSetIntegerValueField(ev, kCGMouseEventClickState, g_click_count);
+    }
+    if (g_mod_flags) CGEventSetFlags(ev, g_mod_flags);
+    CGEventPost(kCGHIDEventTap, ev);
+    CFRelease(ev);
+}
+
 /* Safe HiDPI + Non-HiDPI logical display bounds resolver:
  * CoreGraphics events & CGWarpMouseCursorPosition operate in logical points.
  * Uses live CGDisplayBounds whenever its orientation matches our virtual display
@@ -752,11 +783,7 @@ void ard_mac_pointer_abs(uint32_t display_id, float x_norm, float y_norm) {
     CGEventType ev_type = g_left_down ? kCGEventLeftMouseDragged
                         : (g_right_down ? kCGEventRightMouseDragged : kCGEventMouseMoved);
     CGMouseButton btn = g_left_down ? kCGMouseButtonLeft : kCGMouseButtonRight;
-    CGEventRef ev = CGEventCreateMouseEvent(NULL, ev_type, pt, btn);
-    if (ev) {
-        CGEventPost(kCGHIDEventTap, ev);
-        CFRelease(ev);
-    }
+    ard_mac_post_mouse(ev_type, pt, btn);
 }
 
 void ard_mac_pointer_rel(uint32_t display_id, float dx, float dy) {
@@ -771,14 +798,11 @@ void ard_mac_pointer_rel(uint32_t display_id, float dx, float dy) {
     CGEventType ev_type = g_left_down ? kCGEventLeftMouseDragged
                         : (g_right_down ? kCGEventRightMouseDragged : kCGEventMouseMoved);
     CGMouseButton btn = g_left_down ? kCGMouseButtonLeft : kCGMouseButtonRight;
-    CGEventRef ev = CGEventCreateMouseEvent(NULL, ev_type, pt, btn);
-    if (ev) {
-        CGEventPost(kCGHIDEventTap, ev);
-        CFRelease(ev);
-    }
+    ard_mac_post_mouse(ev_type, pt, btn);
 }
 
-void ard_mac_pointer_btn(uint32_t display_id, uint32_t linux_btn, int pressed) {
+void ard_mac_pointer_btn(uint32_t display_id, uint32_t linux_btn, int pressed, int drag_start) {
+    (void)display_id;
     CGEventType ev_type;
     CGMouseButton btn;
     if (linux_btn == 272) { /* BTN_LEFT */
@@ -793,18 +817,31 @@ void ard_mac_pointer_btn(uint32_t display_id, uint32_t linux_btn, int pressed) {
         btn = kCGMouseButtonCenter;
         ev_type = pressed ? kCGEventOtherMouseDown : kCGEventOtherMouseUp;
     }
-    CGEventRef ev = CGEventCreateMouseEvent(NULL, ev_type, g_last_pos, btn);
-    if (ev) {
-        CGEventPost(kCGHIDEventTap, ev);
-        CFRelease(ev);
+    if (pressed) {
+        if (drag_start) {
+            /* A drag after a tap selects by character / moves a window, not by word. */
+            g_click_count = 1;
+            g_click_time = 0;
+        } else {
+            ard_mac_next_click_count(linux_btn, g_last_pos);
+        }
     }
+    ard_mac_post_mouse(ev_type, g_last_pos, btn);
 }
 
 void ard_mac_pointer_scroll(float dx, float dy) {
-    int32_t vy = (int32_t)(-dy * 2.0f);
-    int32_t vx = (int32_t)(-dx * 2.0f);
+    /* Carry the fraction over so slow scrolling is not rounded away to nothing. */
+    static float rest_x = 0.0f, rest_y = 0.0f;
+    rest_x += -dx * 2.0f;
+    rest_y += -dy * 2.0f;
+    int32_t vy = (int32_t)rest_y;
+    int32_t vx = (int32_t)rest_x;
+    rest_y -= (float)vy;
+    rest_x -= (float)vx;
+    if (vx == 0 && vy == 0) return;
     CGEventRef ev = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, vy, vx);
     if (ev) {
+        if (g_mod_flags) CGEventSetFlags(ev, g_mod_flags);
         CGEventPost(kCGHIDEventTap, ev);
         CFRelease(ev);
     }
@@ -917,7 +954,12 @@ void ard_mac_key_event(uint32_t evdev_keycode, int pressed) {
 
     CGEventRef ev = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)vk, pressed != 0);
     if (ev) {
-        CGEventSetFlags(ev, g_mod_flags);
+        CGEventFlags flags = g_mod_flags;
+        /* Real arrow keys carry these flags; system shortcuts such as Ctrl+arrow look for them. */
+        if (evdev_keycode >= 103 && evdev_keycode <= 108 && evdev_keycode != 104 && evdev_keycode != 107) {
+            flags |= kCGEventFlagMaskSecondaryFn | kCGEventFlagMaskNumericPad;
+        }
+        CGEventSetFlags(ev, flags);
         CGEventPost(kCGHIDEventTap, ev);
         CFRelease(ev);
     }

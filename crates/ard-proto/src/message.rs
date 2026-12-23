@@ -317,6 +317,9 @@ pub enum Message {
     PointerBtn {
         button: u32,
         pressed: bool,
+        /// The press starts a drag, so the host must not count it as part of a double click.
+        /// Encoded as `2` in the press byte; hosts that predate it just see "pressed".
+        drag_start: bool,
     },
     PointerScroll {
         dx: f32,
@@ -503,10 +506,18 @@ pub fn write_message<W: Write>(writer: &mut W, msg: &Message) -> Result<(), Prot
             body[4..8].copy_from_slice(&dy.to_be_bytes());
             write_frame(writer, MsgType::PointerRel, 0, &body)
         }
-        Message::PointerBtn { button, pressed } => {
+        Message::PointerBtn {
+            button,
+            pressed,
+            drag_start,
+        } => {
             let mut body = [0u8; 5];
             body[0..4].copy_from_slice(&button.to_be_bytes());
-            body[4] = u8::from(*pressed);
+            body[4] = match (*pressed, *drag_start) {
+                (false, _) => 0,
+                (true, false) => 1,
+                (true, true) => 2,
+            };
             write_frame(writer, MsgType::PointerBtn, 0, &body)
         }
         Message::PointerScroll { dx, dy } => {
@@ -662,6 +673,7 @@ pub fn read_message<R: Read>(reader: &mut R) -> Result<Message, ProtoError> {
             Ok(Message::PointerBtn {
                 button: u32::from_be_bytes(body[0..4].try_into().unwrap()),
                 pressed: body[4] != 0,
+                drag_start: body[4] == 2,
             })
         }
         MsgType::PointerScroll => {
@@ -702,6 +714,28 @@ pub fn read_message<R: Read>(reader: &mut R) -> Result<Message, ProtoError> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn pointer_button_keeps_the_drag_start_flag() {
+        for (pressed, drag_start, wire) in [(false, false, 0u8), (true, false, 1), (true, true, 2)] {
+            let mut buf = Vec::new();
+            let msg = Message::PointerBtn {
+                button: 272,
+                pressed,
+                drag_start,
+            };
+            write_message(&mut buf, &msg).unwrap();
+            assert_eq!(buf[12], wire);
+            match read_message(&mut Cursor::new(buf)).unwrap() {
+                Message::PointerBtn {
+                    button,
+                    pressed: p,
+                    drag_start: d,
+                } => assert_eq!((button, p, d), (272, pressed, drag_start)),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
 
     #[test]
     fn roundtrip_video_and_control() {

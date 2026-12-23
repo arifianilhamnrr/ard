@@ -1,5 +1,6 @@
 mod client;
 mod discovery;
+mod moonlight;
 mod profiles;
 
 use std::path::PathBuf;
@@ -298,10 +299,12 @@ pub extern "system" fn Java_com_ard_client_ArdCore_nativePointerBtn(
     _class: JClass,
     button: jint,
     pressed: jboolean,
+    drag_start: jboolean,
 ) {
     let _ = client::send_control_or_input(Message::PointerBtn {
         button: button as u32,
         pressed: pressed != 0,
+        drag_start: drag_start != 0,
     });
 }
 

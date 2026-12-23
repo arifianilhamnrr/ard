@@ -99,7 +99,7 @@ object ArdCore {
     external fun nativePointerRel(dx: Float, dy: Float)
 
     @JvmStatic
-    external fun nativePointerBtn(button: Int, pressed: Boolean)
+    external fun nativePointerBtn(button: Int, pressed: Boolean, dragStart: Boolean)
 
     @JvmStatic
     external fun nativePointerScroll(dx: Float, dy: Float)
